@@ -2,6 +2,9 @@ import { BackendType } from '../types/s7-connection';
 import { IS7Backend } from './s7-backend.interface';
 import { NodeS7Backend } from './nodes7-backend';
 import { SimBackend } from './sim-backend';
+import { SinumerikBackend } from './sinumerik-backend';
+import { FetchWriteBackend } from './fetchwrite-backend';
+import { WebApiBackend } from './webapi-backend';
 import { S7Error, S7ErrorCode } from '../utils/error-codes';
 
 export function createBackend(type: BackendType): IS7Backend {
@@ -10,6 +13,12 @@ export function createBackend(type: BackendType): IS7Backend {
       return new SimBackend();
     case 'nodes7':
       return new NodeS7Backend();
+    case 'sinumerik':
+      return new SinumerikBackend();
+    case 'fetchwrite':
+      return new FetchWriteBackend();
+    case 'webapi':
+      return new WebApiBackend();
     case 'snap7': {
       try {
         require.resolve('node-snap7');

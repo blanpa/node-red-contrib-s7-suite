@@ -170,6 +170,20 @@ describe('s7-write node', () => {
       expect(mockBackend.writeCalls).toHaveLength(0);
     });
 
+    it('passes an array or a structure on to a tag name, whose type the PLC knows (Web API)', async () => {
+      for (const payload of [[1, 2, 3], { year: 2026, month: 12 }]) {
+        const node = createNodeContext();
+        constructorFn.call(node, { id: 'write1', type: 's7-write', server: 'config1', address: '"MyDB".list' });
+        const done = jest.fn();
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        await (node as any).listeners('input')[0]({ _msgid: '1', payload }, jest.fn(), done);
+        expect(done).toHaveBeenCalledWith();
+        const item = mockBackend.writeCalls[mockBackend.writeCalls.length - 1][0];
+        expect(item.address).toMatchObject({ area: 'SYM', symbol: '"MyDB".list' });
+        expect(item.value).toBe(payload);
+      }
+    });
+
     it('msg.action disconnects instead of writing when Dynamic control is on', async () => {
       Object.assign(serverNode, { allowDynamic: true, configError: null, getStatus: () => connManager.getStatus() });
       const node = createNodeContext();

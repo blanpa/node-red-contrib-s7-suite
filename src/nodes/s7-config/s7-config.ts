@@ -9,6 +9,8 @@ import { AREA_CODE_MAP, Int64Mode } from '../../types/s7-address';
 import { parseCfg } from '../../core/cfg-parser';
 import { parseTiaXml } from '../../core/tia-xml-parser';
 import { nextAddress, nextSchemaField } from '../../core/next-address';
+import { NCK_VARIABLE_NAMES } from '../../core/nck';
+import { S7ReadItem } from '../../types/s7-address';
 
 interface S7ConfigNodeDef extends NodeDef {
   host: string;
@@ -36,6 +38,10 @@ interface S7ConfigNodeDef extends NodeDef {
   reconnectIntervalType?: 'num' | 'env';
   maxReconnectIntervalType?: 'num' | 'env';
   int64As?: Int64Mode;
+  /** FETCH/WRITE: port of the CP's WRITE connection; empty for read-only */
+  writePort?: number | string;
+  /** Web API: SHA-256 fingerprint of the PLC's certificate */
+  tlsFingerprint?: string;
   // Absent on config nodes saved before these settings existed: auto connect on, dynamic off
   autoConnect?: boolean;
   allowDynamic?: boolean;
@@ -114,16 +120,26 @@ export = function (RED: NodeAPI): void {
       ? PLC_DEFAULT_SLOTS[plcType]
       : numField('slot', PLC_DEFAULT_SLOTS[plcType]);
 
+    const backendType: BackendType = config.backend || 'nodes7';
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const credentials = ((this as any).credentials ?? {}) as { user?: string; password?: string };
+    const writePort = backendType === 'fetchwrite' ? toNum(config.writePort, NaN) : NaN;
+
     this.s7Config = {
       host: strField('host') || '192.168.0.1',
-      port: numField('port', 102),
+      port: numField('port', DEFAULT_PORTS[backendType] ?? 102),
       rack: numField('rack', 0),
       slot,
       plcType,
-      backend: config.backend || 'nodes7',
+      backend: backendType,
       localTSAP: tsapField('localTSAP'),
       remoteTSAP: tsapField('remoteTSAP'),
-      password: (this as any).credentials?.password || undefined, // eslint-disable-line @typescript-eslint/no-explicit-any
+      password: credentials.password || undefined,
+      ...(Number.isFinite(writePort) && { writePort }),
+      ...(backendType === 'webapi' && {
+        user: credentials.user?.trim() || 'Anonymous',
+        tlsFingerprint: String(config.tlsFingerprint ?? '').trim() || undefined,
+      }),
       connectionTimeout: numField('connectionTimeout', 5000),
       requestTimeout: numField('requestTimeout', 3000),
       reconnectInterval: numField('reconnectInterval', 1000),
@@ -182,6 +198,8 @@ export = function (RED: NodeAPI): void {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   RED.nodes.registerType('s7-config', S7ConfigNodeConstructor as any, {
     credentials: {
+      // Web API login; the password is also snap7's session password
+      user: { type: 'text' },
       password: { type: 'password' },
     },
   });
@@ -273,6 +291,39 @@ export = function (RED: NodeAPI): void {
       const backend = configNode.connectionManager.getBackend();
       const isSnap7Backend = configNode.s7Config.backend === 'snap7';
       const addresses: Array<{ address: string; type: string; size: number; info?: string; value?: unknown }> = [];
+
+      // A backend that names its tags lists them, with their values
+      if (backend.browseTags) {
+        const tags = await configNode.connectionManager.execute((b) => b.browseTags!(undefined, true), BROWSE_TAGS_TIMEOUT_MS);
+        const leaves = tags.filter((t) => !t.hasChildren || t.array).slice(0, MAX_BROWSE_VALUES);
+        const values = await readValues(configNode, leaves.map((t) => t.name));
+        for (const tag of tags) {
+          addresses.push({
+            address: tag.name,
+            type: tag.dataType,
+            size: 0,
+            ...(tag.readOnly && { info: 'read-only' }),
+            ...(values.has(tag.name) && { value: values.get(tag.name) }),
+          });
+        }
+        res.json({ addresses });
+        return;
+      }
+
+      // NC variables known by name
+      if (configNode.s7Config.backend === 'sinumerik') {
+        const values = await readValues(configNode, NCK_VARIABLE_NAMES);
+        for (const name of NCK_VARIABLE_NAMES) {
+          const parsed = parseAddress(name);
+          addresses.push({
+            address: name,
+            type: parsed.dataType + (parsed.stringLength ? String(parsed.stringLength) : ''),
+            size: 0,
+            info: 'NC variable',
+            ...(values.has(name) && { value: values.get(name) }),
+          });
+        }
+      }
 
       // Track area buffers for value reading: key = "area:dbNumber", value = { areaCode, dbNumber, size }
       const areaBufferInfo: Array<{ areaCode: number; dbNumber: number; size: number }> = [];
@@ -398,6 +449,21 @@ export = function (RED: NodeAPI): void {
   });
 };
 
+const BROWSE_TAGS_TIMEOUT_MS = 30000;
+const MAX_BROWSE_VALUES = 500;
+
+/** Reads named items in one go; those that fail are left out */
+async function readValues(configNode: S7ConfigNode, names: string[]): Promise<Map<string, unknown>> {
+  const values = new Map<string, unknown>();
+  if (names.length === 0) return values;
+  const items: S7ReadItem[] = names.map((name) => ({ name, address: parseAddress(name) }));
+  try {
+    const results = await configNode.connectionManager.execute((b) => b.read(items), BROWSE_TAGS_TIMEOUT_MS);
+    for (const r of results) if (r.quality === 'good') values.set(r.name, r.value);
+  } catch { /* the list still shows, without values */ }
+  return values;
+}
+
 /**
  * Parses a TSAP written in hex: "0x0100", "0100" or "100", or the dotted form LOGO! Soft
  * Comfort and TIA Portal show ("01.00", high byte then low byte). Returns null for anything else.
@@ -409,9 +475,14 @@ function parseTsap(text: string): number | null {
   return hex ? parseInt(hex[1], 16) : null;
 }
 
+/** The port each backend's protocol listens on, when none is set */
+const DEFAULT_PORTS: Partial<Record<BackendType, number>> = { webapi: 443, fetchwrite: 2000 };
+
 function validateConfig(cfg: {
   host: string;
   port: number;
+  writePort?: number;
+  tlsFingerprint?: string;
   rack: number;
   slot: number;
   localTSAP?: number;
@@ -426,6 +497,12 @@ function validateConfig(cfg: {
   }
   if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) {
     return `invalid port: ${cfg.port}`;
+  }
+  if (cfg.writePort !== undefined && (!Number.isInteger(cfg.writePort) || cfg.writePort < 1 || cfg.writePort > 65535)) {
+    return `invalid write port: ${cfg.writePort}`;
+  }
+  if (cfg.tlsFingerprint !== undefined && cfg.tlsFingerprint.replace(/[\s:]/g, '').search(/^[0-9a-f]{64}$/i) !== 0) {
+    return 'invalid certificate fingerprint (expected the SHA-256 fingerprint: 64 hex digits, colons allowed)';
   }
   if (!Number.isInteger(cfg.rack) || cfg.rack < 0 || cfg.rack > 7) {
     return `invalid rack: ${cfg.rack} (expected 0-7)`;

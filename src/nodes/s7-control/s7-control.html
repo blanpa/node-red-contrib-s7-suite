@@ -5,17 +5,23 @@
     defaults: {
       name: { value: '' },
       server: { value: '', type: 's7-config', required: true },
-      action: { value: 'stop' }
+      action: { value: 'stop' },
+      block: { value: '' }
     },
     inputs: 1,
     outputs: 1,
     icon: 's7-suite.svg',
     paletteLabel: 'S7 Control',
     label: function () {
-      return this.name || this.action || 'S7 Control';
+      if (this.name) return this.name;
+      if (this.action === 'upload' && this.block) return 'upload ' + this.block;
+      return this.action || 'S7 Control';
     },
     oneditprepare: function () {
       s7SuiteStatusDot('#node-input-server', '#s7c-status-dot');
+      $('#node-input-action').on('change', function () {
+        $('.s7c-block-row').toggle($(this).val() === 'upload');
+      }).trigger('change');
     }
   });
 </script>
@@ -35,24 +41,53 @@
   <div class="form-row">
     <label for="node-input-action"><i class="fa fa-power-off"></i> Action</label>
     <select id="node-input-action">
-      <option value="start">Start (Hot Start)</option>
-      <option value="stop">Stop</option>
-      <option value="coldstart">Cold Start</option>
+      <optgroup label="CPU control">
+        <option value="start">Start (Hot Start)</option>
+        <option value="stop">Stop</option>
+        <option value="coldstart">Cold Start</option>
+      </optgroup>
+      <optgroup label="Diagnostics">
+        <option value="mode">Read operating mode</option>
+        <option value="info">Read CPU info</option>
+        <option value="diagbuffer">Read diagnostic buffer</option>
+      </optgroup>
+      <optgroup label="Clock">
+        <option value="readclock">Read PLC clock</option>
+        <option value="setclock">Set PLC clock</option>
+      </optgroup>
+      <optgroup label="Backup">
+        <option value="upload">Upload block</option>
+      </optgroup>
     </select>
   </div>
+  <div class="form-row s7c-block-row">
+    <label for="node-input-block"><i class="fa fa-cube"></i> Block</label>
+    <input type="text" id="node-input-block" placeholder="DB1, FC10, OB1 ...">
+  </div>
   <div class="form-tips">
-    <p>Controls the PLC CPU: Start, Stop, or Cold Start.</p>
-    <p><code>msg.payload</code> can override the configured action at runtime. Valid values: <code>start</code>, <code>stop</code>, <code>coldstart</code>, <code>reset</code> (alias for coldstart).</p>
-    <p><b>Note:</b> CPU control requires the <b>snap7</b> backend. The nodes7 backend does not support these operations.</p>
+    <p>A string in <code>msg.payload</code> overrides the action: <code>start</code>, <code>stop</code>,
+    <code>coldstart</code>, <code>mode</code>, <code>info</code>, <code>diagbuffer</code>, <code>readclock</code>,
+    <code>setclock</code> or <code>upload</code>.</p>
+    <p>Which actions work depends on the backend; see the help.</p>
   </div>
 </script>
 
 <script type="text/html" data-help-name="s7-control">
-  <p>Controls the CPU of a Siemens S7 PLC (Start / Stop / Cold Start).</p>
+  <p>Controls the CPU of a Siemens PLC and reads its diagnostics: Start, Stop, Cold Start, operating
+  mode, CPU info, diagnostic buffer, the PLC clock, and block upload for a program backup.</p>
   <h3>Inputs</h3>
   <dl class="message-properties">
     <dt class="optional">payload <span class="property-type">string</span></dt>
-    <dd>Overrides the configured action. Valid values: <code>start</code>, <code>stop</code>, <code>coldstart</code>, <code>reset</code></dd>
+    <dd>Overrides the configured action: <code>start</code>, <code>stop</code>, <code>coldstart</code>
+    (or <code>reset</code>), <code>mode</code>, <code>info</code>, <code>diagbuffer</code>,
+    <code>readclock</code>, <code>setclock</code> or <code>upload</code>. Anything that isn't a string, such
+    as an inject node's timestamp, is ignored and the node's action runs.</dd>
+    <dt class="optional">time <span class="property-type">Date | number | string</span></dt>
+    <dd><code>setclock</code>: the time to set, as a <code>Date</code>, milliseconds since 1970 or an
+    ISO string. Without it the PLC is set to the server's current time.</dd>
+    <dt class="optional">block <span class="property-type">string</span></dt>
+    <dd><code>upload</code>: the block to upload, such as <code>DB1</code>, <code>FC10</code> or
+    <code>OB1</code>. Overrides the node's Block setting.</dd>
     <dt class="optional">action <span class="property-type">string</span></dt>
     <dd>With <b>Dynamic control</b> on in the <code>s7-config</code>: <code>connect</code>, <code>disconnect</code>,
     <code>reconnect</code> or <code>status</code>. The message then acts on the connection instead of running its PLC command;
@@ -61,8 +96,23 @@
   </dl>
   <h3>Outputs</h3>
   <dl class="message-properties">
-    <dt>payload <span class="property-type">object</span></dt>
-    <dd>Result object with <code>action</code> and <code>success</code> properties</dd>
+    <dt>payload <span class="property-type">object | Buffer</span></dt>
+    <dd><code>{ action, success: true }</code> plus what was read:
+      <ul>
+        <li><code>mode</code>: <code>mode</code> (<code>"run"</code>, <code>"stop"</code>, ...)</li>
+        <li><code>info</code>: <code>orderCode</code>, <code>firmware</code>, <code>moduleTypeName</code>,
+        <code>moduleName</code>, <code>serialNumber</code>, <code>plantName</code>, <code>protection</code>,
+        <code>mode</code>: whatever the CPU answers</li>
+        <li><code>readclock</code>, <code>setclock</code>: <code>time</code> (a <code>Date</code>)</li>
+        <li><code>diagbuffer</code>: <code>entries</code>, newest first, each with <code>id</code>,
+        <code>idHex</code> (as STEP 7 shows it, e.g. <code>16#4302</code>), <code>eventClass</code>,
+        <code>time</code>, <code>info</code> (the event's information bytes in hex) and, from the Web API,
+        <code>text</code></li>
+      </ul>
+      For <code>upload</code> the payload is the block itself as a <code>Buffer</code> (header, code and
+      footer, as STEP 7 would download it), ready for a file node.</dd>
+    <dt class="optional">block <span class="property-type">string</span></dt>
+    <dd><code>upload</code>: the block that was uploaded, e.g. <code>DB1</code>.</dd>
     <dt>s7 <span class="property-type">object</span></dt>
     <dd><code>op</code> (<code>"control"</code>), <code>server</code> (the <code>s7-config</code>'s name, or
     host:port), <code>timestamp</code> (when the message was sent, ms since 1970) and
@@ -70,17 +120,34 @@
     <code>msg.s7</code> on the input message is replaced.</dd>
   </dl>
   <h3>Details</h3>
-  <p>This node sends CPU control commands to the PLC. The action can be configured in the node properties or overridden at runtime via <code>msg.payload</code>.</p>
-  <h4>Actions</h4>
-  <ul>
-    <li><b>start</b> &mdash; Performs a hot start (PlcHotStart)</li>
-    <li><b>stop</b> &mdash; Stops the PLC CPU (PlcStop)</li>
-    <li><b>coldstart</b> / <b>reset</b> &mdash; Performs a cold start (PlcColdStart)</li>
-  </ul>
-  <h4>Backend Requirement</h4>
-  <p><b>snap7 backend only.</b> The nodes7 backend does not support CPU control operations. If the current backend does not support the requested action, the node will report an error.</p>
+  <p>The command waits its turn behind the connection's reads and writes, so it never runs alongside
+  one. A backend that can't run an action reports an error and sends nothing.</p>
+  <h4>Which backend can do what</h4>
+  <table>
+    <tr><th></th><th>snap7</th><th>Web API</th><th>others</th></tr>
+    <tr><td>start, stop</td><td>✓</td><td>✓</td><td>&ndash;</td></tr>
+    <tr><td>coldstart</td><td>✓</td><td>&ndash;</td><td>&ndash;</td></tr>
+    <tr><td>mode</td><td>✓</td><td>✓</td><td>&ndash;</td></tr>
+    <tr><td>info</td><td>✓</td><td>&ndash;</td><td>&ndash;</td></tr>
+    <tr><td>diagbuffer</td><td>✓</td><td>✓</td><td>&ndash;</td></tr>
+    <tr><td>readclock, setclock</td><td>✓</td><td>✓</td><td>&ndash;</td></tr>
+    <tr><td>upload</td><td>✓</td><td>&ndash;</td><td>&ndash;</td></tr>
+  </table>
+  <p>The Web API needs firmware for each: mode from S7-1500 FW V2.9, reading the clock from
+  V3.0, setting it and the diagnostic buffer from V3.1. An older CPU, or a user without the right,
+  answers with an error the node passes on.</p>
+  <h4>The PLC clock</h4>
+  <p>snap7 reads and sets the clock as the server's local time, as a <code>DT</code> address does.
+  The diagnostic buffer's time stamps are read the same way. The Web API's clock is UTC.</p>
+  <h4>The diagnostic buffer</h4>
+  <p>From snap7 each entry has <code>time</code>, <code>id</code> (e.g. <code>0x4302</code>),
+  <code>idHex</code> (<code>"16#4302"</code>), <code>eventClass</code> and <code>info</code> (the
+  event's information bytes as hex). From the Web API it has <code>time</code>, <code>text</code>,
+  <code>longText</code>, <code>helpText</code>, <code>status</code> (<code>incoming</code> or
+  <code>outgoing</code>), <code>textlistId</code> and <code>textId</code>.</p>
   <h4>S7-1200 and S7-1500</h4>
-  <p>These CPUs usually refuse stop and start over PUT/GET: the node reports the PLC's answer
-  ("CPU : Cannot stop PLC" or "CPU : Cannot start PLC") as an error and the CPU stays in its current
-  mode. The commands work on S7-300 and S7-400 CPUs.</p>
+  <p>Over PUT/GET these CPUs usually refuse stop and start ("CPU : Cannot stop PLC"), block upload,
+  and some of the CPU info. The node reports the PLC's answer as an error and nothing changes. The
+  commands work on S7-300 and S7-400 CPUs. With the Web API backend an S7-1500 can be started and
+  stopped, if the user has that right.</p>
 </script>

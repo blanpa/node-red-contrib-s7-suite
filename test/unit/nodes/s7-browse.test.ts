@@ -474,6 +474,44 @@ describe('s7-browse node', () => {
     });
   });
 
+  describe('with a backend that names its tags (Web API)', () => {
+    afterEach(async () => {
+      await connManager.disconnect();
+    });
+
+    it('lists the tags by name with their values, reading only those that hold one', async () => {
+      const serverNode = createServerNode('nodes7');
+      mockRED.nodes.getNode.mockReturnValue(serverNode);
+      const tags = [
+        { name: '"Data"', dataType: 'DB', hasChildren: true, readOnly: false },
+        { name: '"Data".speed', dataType: 'Real', hasChildren: false, readOnly: false },
+        { name: '"Data".list', dataType: 'Int', hasChildren: true, readOnly: false, array: [{ start: 0, count: 3 }] },
+      ];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mockBackend as any).browseTags = jest.fn(async () => tags);
+      mockBackend.readValues = { '"Data".speed': 12.5, '"Data".list': [1, 2, 3] };
+      await connManager.connect();
+
+      const node = createNodeContext();
+      constructorFn.call(node, { id: 'browse1', type: 's7-browse', server: 'config1', scopeDB: true, maxDbNumber: 999 });
+      const send = jest.fn();
+      const done = jest.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (node as any).listeners('input')[0]({ _msgid: '1', payload: null }, send, done);
+
+      expect(done).toHaveBeenCalledWith();
+      const result = send.mock.calls[0][0].payload;
+      expect(result.tags).toEqual(tags);
+      expect(result.addresses).toEqual([
+        { address: '"Data".speed', type: 'Real', value: 12.5 },
+        { address: '"Data".list', type: 'Int', value: [1, 2, 3] },
+      ]);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      expect((mockBackend as any).browseTags).toHaveBeenCalledWith(undefined, true);
+      expect(mockBackend.rawReadCalls).toHaveLength(0);
+    });
+  });
+
   describe('CFG source (offline hardware config)', () => {
     const MINIMAL_CFG = [
       'STATION S7300 , "Demo"',

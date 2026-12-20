@@ -14,6 +14,12 @@ const mockGetAgBlockInfo = jest.fn();
 const mockReadSZL = jest.fn();
 const mockErrorText = jest.fn();
 const mockPlcStatus = jest.fn();
+const mockGetOrderCode = jest.fn();
+const mockGetCpuInfo = jest.fn();
+const mockGetProtection = jest.fn();
+const mockGetPlcDateTime = jest.fn();
+const mockSetPlcDateTime = jest.fn();
+const mockFullUpload = jest.fn();
 
 jest.mock('node-snap7', () => ({
   S7Client: jest.fn().mockImplementation(() => ({
@@ -30,6 +36,12 @@ jest.mock('node-snap7', () => ({
     ListBlocksOfType: mockListBlocksOfType,
     GetAgBlockInfo: mockGetAgBlockInfo,
     ReadSZL: mockReadSZL,
+    GetOrderCode: mockGetOrderCode,
+    GetCpuInfo: mockGetCpuInfo,
+    GetProtection: mockGetProtection,
+    GetPlcDateTime: mockGetPlcDateTime,
+    SetPlcDateTime: mockSetPlcDateTime,
+    FullUpload: mockFullUpload,
     RemotePort: 2,
     PingTimeout: 5,
   })),
@@ -749,6 +761,93 @@ describe('Snap7Backend', () => {
     it('disconnects the old client before reconnecting', async () => {
       await backend.connect({ host: '192.168.1.100', port: 102, rack: 0, slot: 1, plcType: 'S7-1200', backend: 'snap7' });
       expect(mockDisconnect).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('CPU functions', () => {
+    beforeEach(async () => {
+      mockConnectTo.mockImplementation((_h: unknown, _r: unknown, _s: unknown, cb: Function) => cb());
+      mockErrorText.mockImplementation((code: number) => (code === 0x02200000 ? 'CPU : Function not available' : `error ${code}`));
+      await backend.connect({ host: '192.168.1.100', port: 102, rack: 0, slot: 2, plcType: 'S7-300', backend: 'snap7' });
+    });
+
+    it('maps the PlcStatus values to an operating mode', async () => {
+      mockPlcStatus.mockImplementationOnce((cb: Function) => cb(undefined, 0x08));
+      expect(await backend.getOperatingMode()).toBe('run');
+      mockPlcStatus.mockImplementationOnce((cb: Function) => cb(undefined, 0x04));
+      expect(await backend.getOperatingMode()).toBe('stop');
+      mockPlcStatus.mockImplementationOnce((cb: Function) => cb(undefined, 0x00));
+      expect(await backend.getOperatingMode()).toBe('unknown');
+    });
+
+    it('collects the CPU info, trimming snap7\'s padding', async () => {
+      mockGetOrderCode.mockImplementation((cb: Function) => cb(undefined, { Code: '6ES7 315-2EH14-0AB0 \u0000', V1: 3, V2: 2, V3: 6 }));
+      mockGetCpuInfo.mockImplementation((cb: Function) => cb(undefined, {
+        ModuleTypeName: 'CPU 315-2 PN/DP', SerialNumber: 'S C-X4U421302009', ASName: 'Line 1',
+        Copyright: 'Original Siemens Equipment', ModuleName: 'CPU 315-2 PN/DP\u0000\u0000',
+      }));
+      mockGetProtection.mockImplementation((cb: Function) => cb(undefined, { sch_schal: 1, sch_par: 0, sch_rel: 1, bart_sch: 1, anl_sch: 0 }));
+      mockPlcStatus.mockImplementation((cb: Function) => cb(undefined, 0x08));
+      expect(await backend.readCpuInfo()).toEqual({
+        orderCode: '6ES7 315-2EH14-0AB0',
+        firmware: 'V3.2.6',
+        moduleTypeName: 'CPU 315-2 PN/DP',
+        moduleName: 'CPU 315-2 PN/DP',
+        serialNumber: 'S C-X4U421302009',
+        plantName: 'Line 1',
+        copyright: 'Original Siemens Equipment',
+        protection: { sch_schal: 1, sch_par: 0, sch_rel: 1, bart_sch: 1, anl_sch: 0 },
+        mode: 'run',
+      });
+    });
+
+    it('leaves out what the CPU refuses', async () => {
+      mockGetOrderCode.mockImplementation((cb: Function) => cb(undefined, { Code: '6ES7 516-3AN01-0AB0', V1: 2, V2: 9, V3: 4 }));
+      mockGetCpuInfo.mockImplementation((cb: Function) => cb(0x02200000));
+      mockGetProtection.mockImplementation((cb: Function) => cb(0x02200000));
+      mockPlcStatus.mockImplementation((cb: Function) => cb(0x02200000));
+      expect(await backend.readCpuInfo()).toEqual({ orderCode: '6ES7 516-3AN01-0AB0', firmware: 'V2.9.4' });
+    });
+
+    it('fails when the CPU refuses every part of the info', async () => {
+      for (const m of [mockGetOrderCode, mockGetCpuInfo, mockGetProtection, mockPlcStatus]) {
+        m.mockImplementation((cb: Function) => cb(0x02200000));
+      }
+      await expect(backend.readCpuInfo()).rejects.toThrow('GetOrderCode failed: CPU : Function not available');
+    });
+
+    it('reads and sets the clock', async () => {
+      const time = new Date(2026, 11, 20, 10, 30, 0);
+      mockGetPlcDateTime.mockImplementation((cb: Function) => cb(undefined, time));
+      mockSetPlcDateTime.mockImplementation((_t: unknown, cb: Function) => cb());
+      expect(await backend.readClock()).toBe(time);
+      await backend.writeClock(time);
+      expect(mockSetPlcDateTime).toHaveBeenCalledWith(time, expect.any(Function));
+    });
+
+    it('reads the diagnostic buffer from SZL 0x00A0', async () => {
+      const szl = Buffer.alloc(4 + 20);
+      szl.writeUInt16LE(20, 0);
+      szl.writeUInt16LE(1, 2);
+      szl.writeUInt16BE(0x4302, 4);
+      Buffer.from('26122010300000001', 'hex').copy(szl, 16);
+      mockReadSZL.mockImplementation((_id: unknown, _index: unknown, cb: Function) => cb(undefined, szl));
+      const entries = await backend.readDiagBuffer();
+      expect(mockReadSZL).toHaveBeenCalledWith(0x00a0, 0, expect.any(Function));
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ id: 0x4302, idHex: '16#4302', eventClass: 4 });
+    });
+
+    it('uploads a whole block', async () => {
+      const data = Buffer.from([0x70, 0x70]);
+      mockFullUpload.mockImplementation((_t: unknown, _n: unknown, _size: unknown, cb: Function) => cb(undefined, data));
+      expect(await backend.uploadBlock('FC', 10)).toBe(data);
+      expect(mockFullUpload).toHaveBeenCalledWith(0x43, 10, expect.any(Number), expect.any(Function));
+    });
+
+    it('reports a refused upload with the block named', async () => {
+      mockFullUpload.mockImplementation((_t: unknown, _n: unknown, _size: unknown, cb: Function) => cb(0x02200000));
+      await expect(backend.uploadBlock('OB', 1)).rejects.toThrow('Uploading OB1 failed: CPU : Function not available');
     });
   });
 });

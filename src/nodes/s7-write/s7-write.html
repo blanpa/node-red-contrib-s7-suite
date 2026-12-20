@@ -54,7 +54,7 @@
       });
 
       // Schema editableList for struct mode
-      var S7_TYPES = ['BOOL','BYTE','WORD','DWORD','INT','DINT','LINT','USINT','UINT','UDINT','ULINT','REAL','LREAL','CHAR','STRING','WSTRING','DATE','TIME','TIME_OF_DAY','S5TIME','DATE_AND_TIME','DT','DTZ','DTL','DTLZ'];
+      var S7_TYPES = ['BOOL','BYTE','WORD','DWORD','INT','DINT','LINT','USINT','UINT','UDINT','ULINT','REAL','LREAL','CHAR','STRING','WSTRING','DATE','TIME','TIME_OF_DAY','S5TIME','KG','DATE_AND_TIME','DT','DTZ','DTL','DTLZ'];
       var schemaList = $('#s7w-schema-list').css({ 'min-height': '150px' }).editableList({
         addButton: 'Add field',
         removable: true,
@@ -124,7 +124,7 @@
       }).on('change', function (event, type, value) {
         var typeChanged = type !== lastType;
         lastType = type;
-        var isAddress = /^(DB\d+[,.]|[MIQCTEA][A-Z]*\d)/i.test(value || '');
+        var isAddress = /^(DB\d+[,.]|[MIQCTEA][A-Z]*\d|"|NCK:|\/)/i.test(value || '');
         if (!typeChanged) {
           // Leave what the user typed alone
         } else if (type === 'str') {

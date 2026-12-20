@@ -2,6 +2,7 @@ import { IS7Backend } from './s7-backend.interface';
 import { S7ConnectionConfig } from '../types/s7-connection';
 import { S7ReadItem, S7ReadResult, S7WriteItem } from '../types/s7-address';
 import { S7BlockInfo, S7BlockList, S7BlockType } from '../types/s7-browse';
+import { areaNotSupported } from '../core/address-parser';
 import { addressByteLength, readAddressValue, ReadOptions, stringWrite, writeAddressValue } from '../core/data-converter';
 
 export class SimBackend implements IS7Backend {
@@ -60,6 +61,13 @@ export class SimBackend implements IS7Backend {
     return items.map((item) => {
       try {
         const addr = item.address;
+        const wrongArea = areaNotSupported(addr, 'sim');
+        if (wrongArea) {
+          return {
+            name: item.name, address: addr, value: null,
+            quality: 'bad' as const, timestamp: Date.now(), error: wrongArea,
+          };
+        }
         const key = this.areaKey(addr.area, addr.dbNumber);
         const buf = this.memory.get(key);
 
@@ -99,6 +107,8 @@ export class SimBackend implements IS7Backend {
   async write(items: S7WriteItem[]): Promise<void> {
     for (const item of items) {
       const addr = item.address;
+      const wrongArea = areaNotSupported(addr, 'sim');
+      if (wrongArea) throw new Error(wrongArea);
       const key = this.areaKey(addr.area, addr.dbNumber);
       let buf = this.memory.get(key);
 

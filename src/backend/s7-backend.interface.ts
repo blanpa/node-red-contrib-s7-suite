@@ -1,6 +1,7 @@
 import { S7ConnectionConfig } from '../types/s7-connection';
 import { S7ReadItem, S7ReadResult, S7WriteItem } from '../types/s7-address';
-import { S7BlockInfo, S7BlockList, S7BlockType } from '../types/s7-browse';
+import { S7BlockInfo, S7BlockList, S7BlockType, TagInfo } from '../types/s7-browse';
+import { CpuInfo, DiagnosticEntry, OperatingMode } from '../types/s7-cpu';
 
 /** Interface for S7 PLC communication backends. */
 export interface IS7Backend {
@@ -32,10 +33,24 @@ export interface IS7Backend {
   getBlockInfo(blockType: S7BlockType, blockNumber: number): Promise<S7BlockInfo>;
   /** Reads System Status List (SZL) data from the PLC. */
   readSZL(id: number, index: number): Promise<Buffer>;
-  /** Starts the PLC (hot start). snap7 only. */
+  /** Starts the PLC (hot start). */
   plcStart?(): Promise<void>;
-  /** Stops the PLC. snap7 only. */
+  /** Stops the PLC. */
   plcStop?(): Promise<void>;
-  /** Cold starts the PLC. snap7 only. */
+  /** Cold starts the PLC. */
   plcColdStart?(): Promise<void>;
+  /** Reads the CPU's operating mode. */
+  getOperatingMode?(): Promise<OperatingMode>;
+  /** Reads the CPU's identity (order code, firmware, module and serial number, ...). */
+  readCpuInfo?(): Promise<CpuInfo>;
+  /** Reads the PLC clock. */
+  readClock?(): Promise<Date>;
+  /** Sets the PLC clock. */
+  writeClock?(time: Date): Promise<void>;
+  /** Reads the CPU's diagnostic buffer, newest entry first. */
+  readDiagBuffer?(): Promise<DiagnosticEntry[]>;
+  /** Uploads a whole block (header, body and footer), as a backup that can be downloaded again. */
+  uploadBlock?(blockType: S7BlockType, blockNumber: number): Promise<Buffer>;
+  /** Lists PLC tags by name: those under `parent` (the top level without), with `deep` all below it. */
+  browseTags?(parent?: string, deep?: boolean): Promise<TagInfo[]>;
 }

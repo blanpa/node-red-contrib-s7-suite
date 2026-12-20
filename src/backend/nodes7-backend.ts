@@ -2,7 +2,7 @@ import { IS7Backend } from './s7-backend.interface';
 import { S7ConnectionConfig } from '../types/s7-connection';
 import { S7Address, S7ReadItem, S7ReadResult, S7WriteItem, AREA_CODE_MAP } from '../types/s7-address';
 import { S7BlockInfo, S7BlockList, S7BlockType } from '../types/s7-browse';
-import { toNodes7Address } from '../core/address-parser';
+import { areaNotSupported, toNodes7Address } from '../core/address-parser';
 import { addressByteLength, arrayValues, stringWrite, writeAddressValue } from '../core/data-converter';
 import { S7Error, S7ErrorCode, describeError, describeRawRequest } from '../utils/error-codes';
 
@@ -194,7 +194,7 @@ export class NodeS7Backend implements IS7Backend {
 
     const prepared = items.map((item) => {
       const addr = item.nodes7Address ?? toNodes7Address(item.address);
-      return { item, addr, unsupported: nodes7Unsupported(addr) };
+      return { item, addr, unsupported: areaNotSupported(item.address, 'nodes7') ?? nodes7Unsupported(addr) };
     });
     // Addresses nodes7 can't handle are reported bad without being sent to it
     const addrList = prepared.filter((p) => !p.unsupported).map((p) => p.addr);
@@ -274,6 +274,8 @@ export class NodeS7Backend implements IS7Backend {
     // drop (see NODES7_DB_TYPES). Strings are checked against their header when they are sized.
     for (const item of items) {
       const type = item.address.dataType;
+      const wrongArea = areaNotSupported(item.address, 'nodes7');
+      if (wrongArea) throw new S7Error(S7ErrorCode.WRITE_FAILED, wrongArea);
       if (type === 'STRING' || type === 'WSTRING') continue;
       if (item.address.arrayLength !== undefined) arrayValues(item.address, item.value);
       const unsupported = nodes7Unsupported(item.nodes7Address ?? toNodes7Address(item.address));

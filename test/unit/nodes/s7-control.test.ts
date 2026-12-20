@@ -7,7 +7,8 @@ import s7ControlModule = require('../../../src/nodes/s7-control/s7-control');
 describe('s7-control node', () => {
   let registeredType: string;
   let constructorFn: Function;
-  let mockBackend: MockBackend & { plcStop?: jest.Mock; plcStart?: jest.Mock };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let mockBackend: MockBackend & Record<string, any>;
   let connManager: ConnectionManager;
 
   const mockRED = {
@@ -26,7 +27,10 @@ describe('s7-control node', () => {
     connManager = new ConnectionManager(mockBackend, {
       host: '192.168.1.100', port: 102, rack: 0, slot: 1, plcType: 'S7-1200', backend: 'snap7',
     });
-    return { name: 'PLC 1', connectionManager: connManager, registerChildNode: jest.fn(), deregisterChildNode: jest.fn() };
+    return {
+      name: 'PLC 1', connectionManager: connManager, s7Config: { backend: 'nodes7' },
+      registerChildNode: jest.fn(), deregisterChildNode: jest.fn(),
+    };
   }
 
   function createNodeContext() {
@@ -43,11 +47,16 @@ describe('s7-control node', () => {
     return { send, done };
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.clearAllMocks();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     s7ControlModule(mockRED as any);
     mockRED.nodes.getNode.mockReturnValue(createServerNode());
+    await connManager.connect();
+  });
+
+  afterEach(async () => {
+    await connManager.disconnect();
   });
 
   it('registers the s7-control type', () => {
@@ -76,7 +85,7 @@ describe('s7-control node', () => {
   it('refuses when the backend has no CPU control, and sends nothing', async () => {
     const { send, done } = await run({ _msgid: '1' });
     expect(send).not.toHaveBeenCalled();
-    expect(done.mock.calls[0][0].message).toBe('plcStop is not supported by the current backend. Use the snap7 backend for CPU control.');
+    expect(done.mock.calls[0][0].message).toBe("Stop isn't supported by the nodes7 backend.");
   });
 
   it('refuses an unknown command', async () => {
@@ -90,5 +99,100 @@ describe('s7-control node', () => {
     const { send, done } = await run({ _msgid: '1' });
     expect(send).not.toHaveBeenCalled();
     expect(done.mock.calls[0][0].message).toBe('PlcStop failed: CPU : Cannot stop PLC');
+  });
+
+  it('runs the configured action when msg.payload is not a string (an inject timestamp)', async () => {
+    mockBackend.plcStop = jest.fn().mockResolvedValue(undefined);
+    const { send, done } = await run({ _msgid: '1', payload: 1791100000000 });
+    expect(mockBackend.plcStop).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0].payload).toEqual({ action: 'stop', success: true });
+    expect(done).toHaveBeenCalledWith();
+  });
+
+  it('fails while disconnected instead of sending the command', async () => {
+    mockBackend.plcStop = jest.fn().mockResolvedValue(undefined);
+    await connManager.disconnect();
+    const { send, done } = await run({ _msgid: '1' });
+    expect(mockBackend.plcStop).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(done.mock.calls[0][0].message).toBe('Not connected');
+  });
+
+  it('reads the operating mode', async () => {
+    mockBackend.getOperatingMode = jest.fn().mockResolvedValue('run');
+    const { send } = await run({ _msgid: '1' }, 'mode');
+    expect(send.mock.calls[0][0].payload).toEqual({ action: 'mode', success: true, mode: 'run' });
+  });
+
+  it('reads the CPU info', async () => {
+    mockBackend.readCpuInfo = jest.fn().mockResolvedValue({ orderCode: '6ES7 315-2EH14-0AB0', firmware: 'V3.2.6' });
+    const { send } = await run({ _msgid: '1', payload: 'info' });
+    expect(send.mock.calls[0][0].payload).toEqual({
+      action: 'info', success: true, orderCode: '6ES7 315-2EH14-0AB0', firmware: 'V3.2.6',
+    });
+  });
+
+  it('reads the clock', async () => {
+    const time = new Date('2026-12-20T10:00:00Z');
+    mockBackend.readClock = jest.fn().mockResolvedValue(time);
+    const { send } = await run({ _msgid: '1' }, 'readclock');
+    expect(send.mock.calls[0][0].payload).toEqual({ action: 'readclock', success: true, time });
+  });
+
+  it('sets the clock to msg.time', async () => {
+    mockBackend.writeClock = jest.fn().mockResolvedValue(undefined);
+    const { send } = await run({ _msgid: '1', time: '2026-12-20T10:00:00Z' }, 'setclock');
+    const time = new Date('2026-12-20T10:00:00Z');
+    expect(mockBackend.writeClock).toHaveBeenCalledWith(time);
+    expect(send.mock.calls[0][0].payload).toEqual({ action: 'setclock', success: true, time });
+  });
+
+  it('sets the clock to now without msg.time', async () => {
+    mockBackend.writeClock = jest.fn().mockResolvedValue(undefined);
+    const before = Date.now();
+    await run({ _msgid: '1' }, 'setclock');
+    const set = (mockBackend.writeClock as jest.Mock).mock.calls[0][0] as Date;
+    expect(set.getTime()).toBeGreaterThanOrEqual(before);
+    expect(set.getTime()).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('refuses a msg.time that is not a date', async () => {
+    mockBackend.writeClock = jest.fn().mockResolvedValue(undefined);
+    const { done } = await run({ _msgid: '1', time: 'soon' }, 'setclock');
+    expect(mockBackend.writeClock).not.toHaveBeenCalled();
+    expect(done.mock.calls[0][0].message).toMatch(/^msg.time must be a Date/);
+  });
+
+  it('reads the diagnostic buffer', async () => {
+    const entries = [{ id: 0x4302, idHex: '16#4302', eventClass: 4, time: null, info: '00' }];
+    mockBackend.readDiagBuffer = jest.fn().mockResolvedValue(entries);
+    const { send } = await run({ _msgid: '1' }, 'diagbuffer');
+    expect(send.mock.calls[0][0].payload).toEqual({ action: 'diagbuffer', success: true, entries });
+  });
+
+  it('uploads the node\'s block as the payload, naming it in msg.block', async () => {
+    const data = Buffer.from([0x70, 0x70, 0x01]);
+    mockBackend.uploadBlock = jest.fn().mockResolvedValue(data);
+    const node = createNodeContext();
+    constructorFn.call(node, { id: 'ctl1', type: 's7-control', server: 'config1', action: 'upload', block: 'fc 10' });
+    const send = jest.fn();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (node as any).listeners('input')[0]({ _msgid: '1' }, send, jest.fn());
+    expect(mockBackend.uploadBlock).toHaveBeenCalledWith('FC', 10);
+    expect(send.mock.calls[0][0].payload).toBe(data);
+    expect(send.mock.calls[0][0].block).toBe('FC10');
+  });
+
+  it('takes the block to upload from msg.block', async () => {
+    mockBackend.uploadBlock = jest.fn().mockResolvedValue(Buffer.alloc(0));
+    await run({ _msgid: '1', block: 'DB7' }, 'upload');
+    expect(mockBackend.uploadBlock).toHaveBeenCalledWith('DB', 7);
+  });
+
+  it('refuses an upload without a block', async () => {
+    mockBackend.uploadBlock = jest.fn();
+    const { done } = await run({ _msgid: '1' }, 'upload');
+    expect(mockBackend.uploadBlock).not.toHaveBeenCalled();
+    expect(done.mock.calls[0][0].message).toMatch(/^Upload needs a block such as DB1/);
   });
 });

@@ -264,4 +264,43 @@ describe('ConnectionManager - extra coverage', () => {
     );
     expect(queueFullErrors.length).toBeGreaterThan(0);
   });
+
+  describe('execute', () => {
+    it('runs a backend operation in the queue, after the request before it', async () => {
+      await manager.connect();
+      const order: string[] = [];
+      let release!: () => void;
+      const first = manager.execute(() => new Promise<void>((resolve) => {
+        order.push('first started');
+        release = () => { order.push('first done'); resolve(); };
+      }));
+      const second = manager.execute(async (b) => {
+        order.push('second started');
+        return b === backend;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(order).toEqual(['first started']);
+      release();
+      await first;
+      expect(await second).toBe(true);
+      expect(order).toEqual(['first started', 'first done', 'second started']);
+    });
+
+    it('takes a longer timeout for a request that needs one', async () => {
+      const slow = new ConnectionManager(backend, { ...config, requestTimeout: 20 });
+      await slow.connect();
+      await expect(slow.execute(() => new Promise((r) => setTimeout(() => r('late'), 60)))).rejects.toMatchObject({
+        code: S7ErrorCode.REQUEST_TIMEOUT,
+      });
+      await slow.disconnect();
+      await slow.connect();
+      expect(await slow.execute(() => new Promise((r) => setTimeout(() => r('late'), 60)), 500)).toBe('late');
+      await slow.disconnect();
+    });
+
+    it('refuses while disconnected', async () => {
+      await expect(manager.execute(async () => 1)).rejects.toThrow(new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected'));
+    });
+  });
 });
+

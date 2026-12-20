@@ -1,8 +1,9 @@
 import { S7Address, S7AreaType, S7DataType } from '../types';
 import { S7Error, S7ErrorCode } from '../utils/error-codes';
+import { formatNck, parseNck } from './nck';
 
 const NODES7_REGEX =
-  /^(DB)(\d+),(BOOL|X|BYTE|WORD|DWORD|INT|DINT|REAL|LREAL|CHAR|STRING|USINT|UINT|UDINT|LINT|ULINT|DATE|TIME|TIME_OF_DAY|DATE_AND_TIME|DTLZ|DTL|DTZ|DT|S5TIME|WSTRING)(\d+)(?:\.(\d+))?(?:\.(\d+))?$/i;
+  /^(DB)(\d+),(BOOL|X|BYTE|WORD|DWORD|INT|DINT|REAL|LREAL|CHAR|STRING|USINT|UINT|UDINT|LINT|ULINT|DATE|TIME|TIME_OF_DAY|DATE_AND_TIME|DTLZ|DTL|DTZ|DT|S5TIME|KG|WSTRING)(\d+)(?:\.(\d+))?(?:\.(\d+))?$/i;
 
 const IEC_REGEX =
   /^(DB)(\d+)\.(DBX|DBB|DBW|DBD)(\d+)(?:\.(\d))?$/i;
@@ -24,6 +25,9 @@ const AREA_SIZE_TYPE_MAP: Record<string, S7DataType> = {
   D: 'DWORD',
 };
 
+// A PLC tag by name, as the Web API takes it: "MyDB".Static_1, "Motor".axis[2]."pos", "MotorSpeed"
+const SYMBOL_REGEX = /^"[^"]+"(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)|\[\s*-?\d+(?:\s*,\s*-?\d+)*\s*\])*$/;
+
 const AREA_LETTER_MAP: Record<string, S7AreaType> = {
   M: 'M',
   I: 'I',
@@ -32,63 +36,63 @@ const AREA_LETTER_MAP: Record<string, S7AreaType> = {
   T: 'T',
 };
 
-/** Splits a whitespace- or semicolon-delimited string into individual S7 address strings. */
+/**
+ * Splits a whitespace- or semicolon-delimited string into individual S7 address strings. A PLC
+ * tag name in quotes ("My DB".value) and an index in brackets ([u1, 2]) are kept whole.
+ */
 export function splitAddresses(input: string): string[] {
-  const results: string[] = [];
+  const tokens: string[] = [];
   let current = '';
-
-  const parts = input.split(/\s+/);
-  for (const part of parts) {
-    const trimmed = part.replace(/;$/, '');
-    if (!trimmed) continue;
-
-    if (current) {
-      // Check if this part looks like a data type continuation (e.g. "REAL0" after "DB1,")
-      // nodes7 format: "DB1,REAL0" — if current ends with comma, join
-      if (current.endsWith(',')) {
-        current += trimmed;
-        results.push(current);
-        current = '';
-        continue;
-      }
-      // current is complete, push it
-      results.push(current);
+  let quoted = false;
+  let depth = 0;
+  for (const ch of input) {
+    if (ch === '"') quoted = !quoted;
+    else if (!quoted && ch === '[') depth++;
+    else if (!quoted && ch === ']') depth = Math.max(0, depth - 1);
+    if (!quoted && depth === 0 && (/\s/.test(ch) || ch === ';')) {
+      if (current) tokens.push(current);
       current = '';
-    }
-
-    // Check if this is a nodes7-style address with comma (complete or partial)
-    if (/^DB\d+,/i.test(trimmed) && !/^DB\d+,\w+\d+/i.test(trimmed)) {
-      // Partial: "DB1," without the type part — wait for next
-      current = trimmed;
     } else {
-      results.push(trimmed);
+      current += ch;
     }
   }
-  if (current) {
-    // If current still ends with comma, it's incomplete but push as-is
-    results.push(current.replace(/,$/, ''));
-  }
+  if (current) tokens.push(current);
 
-  // If no whitespace splitting produced results, try semicolon
-  if (results.length === 0 && input.trim()) {
-    return [input.trim()];
+  // A nodes7 address written with a space after its comma ("DB1, REAL0") is one address
+  const partial = (t: string): boolean => /^DB\d+,/i.test(t) && !/^DB\d+,\w+\d+/i.test(t);
+  const results: string[] = [];
+  for (const token of tokens) {
+    const last = results.length - 1;
+    if (last >= 0 && partial(results[last]) && results[last].endsWith(',')) {
+      results[last] += token;
+    } else if (last >= 0 && partial(results[last]) && !partial(token) && !/^DB\d+[,.]/i.test(token)) {
+      results[last] += token;
+    } else {
+      results.push(token);
+    }
   }
-
-  // If only one result and it contains semicolons, split on those
-  if (results.length === 1 && results[0].includes(';')) {
-    return results[0].split(';').map((s) => s.trim()).filter(Boolean);
-  }
-
-  return results;
+  // An unfinished "DB1," at the end is passed on without its comma, to be reported by the parser
+  return results.map((r) => r.replace(/^(DB\d+),$/i, '$1'));
 }
 
 /**
  * Parses an S7 address string into a structured S7Address object.
- * Supports nodes7-style (DB1,REAL0), IEC-style (DB1.DBD0), and area-style (MW4, I0.1).
+ * Supports nodes7-style (DB1,REAL0), IEC-style (DB1.DBD0), and area-style (MW4, I0.1), a PLC tag
+ * by name ("MyDB".value, for the Web API backend) and a SINUMERIK NC variable
+ * (/Channel/State/actParts or NCK:C1/SMA/2/1:LREAL, for the sinumerik backend).
  * @throws S7Error with INVALID_ADDRESS code for unparsable or invalid addresses
  */
 export function parseAddress(input: string): S7Address {
   const trimmed = input.trim();
+
+  if (trimmed.startsWith('"')) {
+    if (!SYMBOL_REGEX.test(trimmed)) {
+      throw new S7Error(S7ErrorCode.INVALID_ADDRESS, `Cannot parse PLC tag name: ${trimmed} (e.g. "MyDB".value or "MotorSpeed")`);
+    }
+    return { area: 'SYM', dbNumber: 0, dataType: 'VARIANT', offset: 0, bitOffset: 0, symbol: trimmed };
+  }
+  const nck = parseNck(trimmed);
+  if (nck) return nck;
 
   let result = tryParseNodes7Style(trimmed);
   if (!result) result = tryParseIECStyle(trimmed);
@@ -233,8 +237,36 @@ function tryParseAreaStyle(input: string): S7Address | null {
   };
 }
 
-/** Converts a structured S7Address object back into a nodes7-compatible address string. */
+/**
+ * Why a backend that reads memory areas can't handle an address, or undefined if it can. A tag
+ * name or an NC variable needs the backend that speaks its protocol.
+ */
+export function areaNotSupported(addr: S7Address, backend: string): string | undefined {
+  if (addr.area === 'SYM') {
+    return `${addr.symbol} is a PLC tag name, which only the Web API backend can read and write (not ${backend})`;
+  }
+  if (addr.area === 'NCK') {
+    return `${formatNck(addr)} is a SINUMERIK NC variable, which only the sinumerik backend can read and write (not ${backend})`;
+  }
+  return undefined;
+}
+
+/** Why a mode that moves raw memory (buffer, bits, struct) can't take an address in this area */
+export function rawAreaOnly(area: S7AreaType, mode: string): string {
+  if (area === 'SYM' || area === 'NCK') {
+    const what = area === 'SYM' ? 'a PLC tag name' : 'an NC variable';
+    return `Mode "${mode}" reads and writes PLC memory by address, which ${what} isn't; use mode "single" or "object"`;
+  }
+  return `Unsupported area: ${area}`;
+}
+
+/**
+ * Converts a structured S7Address object back into a nodes7-compatible address string. A tag name
+ * or an NC variable has no nodes7 form; it is given in its own (the nodes7 backend refuses it).
+ */
 export function toNodes7Address(addr: S7Address): string {
+  if (addr.area === 'SYM') return addr.symbol ?? '';
+  if (addr.area === 'NCK') return formatNck(addr);
   if (addr.area === 'DB') {
     // nodes7 only recognises X for a DB bit; it ignores an item typed BOOL
     const typeToken = addr.dataType === 'BOOL' ? 'X' : addr.dataType;
@@ -264,6 +296,7 @@ export function toNodes7Address(addr: S7Address): string {
     INT: 'W',
     DINT: 'D',
     REAL: 'D',
+    KG: 'D',
   };
   const sizeLetter = sizeMap[addr.dataType] || 'B';
   let result = `${prefix}${sizeLetter}${addr.offset}`;

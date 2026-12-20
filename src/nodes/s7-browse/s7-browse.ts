@@ -5,6 +5,7 @@ import { IS7Backend } from '../../backend/s7-backend.interface';
 import { BrowseResult, BrowseScope, AreaInfo } from '../../types/s7-browse';
 import { S7DataType } from '../../types/s7-address';
 import { readValue } from '../../core/data-converter';
+import { parseAddress } from '../../core/address-parser';
 import { statusForState } from '../shared/status-helper';
 import { parseCfg, CfgParseResult } from '../../core/cfg-parser';
 import { handleConnectionAction } from '../shared/connection-action';
@@ -120,7 +121,10 @@ export = function (RED: NodeAPI): void {
         const isSnap7 = serverNode.s7Config.backend === 'snap7';
 
         let result: BrowseResult;
-        if (isSnap7) {
+        if (backend.browseTags) {
+          this.status({ fill: 'blue', shape: 'ring', text: 'browsing tags' });
+          result = await browseTags(serverNode);
+        } else if (isSnap7) {
           result = await browseSnap7(backend, scope, (progress) => {
             this.status({
               fill: 'blue',
@@ -163,6 +167,29 @@ export = function (RED: NodeAPI): void {
 
   RED.nodes.registerType('s7-browse', S7BrowseNodeConstructor);
 };
+
+/** At most this many tag values are read along with the list */
+const MAX_TAG_VALUES = 500;
+const BROWSE_TAGS_TIMEOUT_MS = 30000;
+
+/** Lists the PLC's tags by name (Web API), with the values of those that hold one */
+async function browseTags(serverNode: S7ConfigNode): Promise<BrowseResult> {
+  const cm = serverNode.connectionManager;
+  const tags = await cm.execute((b) => b.browseTags!(undefined, true), BROWSE_TAGS_TIMEOUT_MS);
+  const leaves = tags.filter((t) => !t.hasChildren || t.array).slice(0, MAX_TAG_VALUES);
+  const values = new Map<string, unknown>();
+  if (leaves.length > 0) {
+    const items = leaves.map((t) => ({ name: t.name, address: parseAddress(t.name) }));
+    const results = await cm.execute((b) => b.read(items), BROWSE_TAGS_TIMEOUT_MS);
+    for (const r of results) if (r.quality === 'good') values.set(r.name, r.value);
+  }
+  return {
+    blocks: [],
+    areas: [],
+    tags,
+    addresses: leaves.map((t) => ({ address: t.name, type: t.dataType, value: values.get(t.name) ?? null })),
+  };
+}
 
 async function browseSnap7(
   backend: IS7Backend,

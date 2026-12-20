@@ -380,9 +380,12 @@
       debug: { value: false },
       int64As: { value: 'number' },
       autoConnect: { value: true },
-      allowDynamic: { value: false }
+      allowDynamic: { value: false },
+      writePort: { value: '', validate: function (v) { return v === '' || v === undefined || (/^\d+$/.test(String(v)) && v >= 1 && v <= 65535); } },
+      tlsFingerprint: { value: '', validate: function (v) { return !v || /^[0-9a-f]{64}$/i.test(String(v).replace(/[\s:]/g, '')); } }
     },
     credentials: {
+      user: { type: 'text' },
       password: { type: 'password' }
     },
     label: function () {
@@ -438,12 +441,30 @@
         if (plcDefaults[plcType] !== undefined && slotInput.typedInput('type') === 'num') {
           slotInput.typedInput('value', plcDefaults[plcType]);
         }
-        $('.tsap-row').show();
+        updateBackendInfo();
       });
+      // The port each protocol listens on; switching backend moves a port left at the old default
+      var defaultPorts = { webapi: 443, fetchwrite: 2000 };
+      var portFor = function (backend) { return defaultPorts[backend] || 102; };
+      var lastBackend = $('#node-config-input-backend').val();
       function updateBackendInfo() {
         var val = $('#node-config-input-backend').val();
-        $('#backend-info-sim, #backend-info-nodes7, #backend-info-snap7').hide();
+        $('#backend-info > div').hide();
         $('#backend-info-' + val).show();
+        var portInput = $('#node-config-input-port');
+        if (val !== lastBackend && portInput.typedInput('type') === 'num'
+            && String(portInput.typedInput('value')) === String(portFor(lastBackend))) {
+          portInput.typedInput('value', portFor(val));
+        }
+        lastBackend = val;
+        // Rack, slot and TSAPs are S7comm's; FETCH/WRITE and the Web API have none
+        var s7comm = val !== 'webapi' && val !== 'fetchwrite';
+        $('.s7comm-row').toggle(s7comm);
+        $('.tsap-row').toggle(s7comm);
+        $('.fetchwrite-row').toggle(val === 'fetchwrite');
+        $('.webapi-row').toggle(val === 'webapi');
+        $('.password-row').toggle(val === 'snap7' || val === 'webapi');
+        $('#node-config-input-password').attr('placeholder', val === 'webapi' ? 'Login password (empty for Anonymous)' : 'Session password (optional)');
         if (val === 'snap7') {
           $.getJSON('s7-suite/snap7-available', function (data) {
             if (!data.available) { $('#snap7-warning').show(); } else { $('#snap7-warning').hide(); }
@@ -490,19 +511,22 @@
     <label for="node-config-input-plcType"><i class="fa fa-microchip"></i> PLC Type</label>
     <select id="node-config-input-plcType">
       <option value="S7-200">S7-200</option>
+      <option value="S7-200 SMART">S7-200 SMART</option>
       <option value="S7-300">S7-300</option>
       <option value="S7-400">S7-400</option>
       <option value="S7-1200">S7-1200</option>
       <option value="S7-1500">S7-1500</option>
       <option value="LOGO">LOGO</option>
+      <option value="SINUMERIK">SINUMERIK (NCK)</option>
+      <option value="S5">S5 (FETCH/WRITE)</option>
     </select>
   </div>
-  <div class="form-row">
+  <div class="form-row s7comm-row">
     <label for="node-config-input-rack"><i class="fa fa-server"></i> Rack</label>
     <input type="text" id="node-config-input-rack" placeholder="0" style="width: calc(100% - 155px);">
     <input type="hidden" id="node-config-input-rackType">
   </div>
-  <div class="form-row">
+  <div class="form-row s7comm-row">
     <label for="node-config-input-slot"><i class="fa fa-th"></i> Slot</label>
     <input type="text" id="node-config-input-slot" placeholder="1" style="width: calc(100% - 155px);">
     <input type="hidden" id="node-config-input-slotType">
@@ -513,6 +537,9 @@
       <option value="sim">Simulator &mdash; no PLC needed, generates test data</option>
       <option value="nodes7">nodes7 &mdash; pure JS, works everywhere, no block listing</option>
       <option value="snap7">snap7 &mdash; native C, fast, block listing &amp; SZL reads</option>
+      <option value="sinumerik">SINUMERIK &mdash; NC variables of an 840D / 828D (S7comm)</option>
+      <option value="fetchwrite">FETCH/WRITE &mdash; S5, S5 gateways, S7 CPs with FETCH/WRITE</option>
+      <option value="webapi">Web API &mdash; S7-1500 / S7-1200 tags by name over HTTPS</option>
     </select>
   </div>
   <div id="snap7-warning" class="form-tips s7c-tip" style="display:none;"><i class="fa fa-warning"></i> <b>node-snap7</b> is not installed. It is an optional native C library that requires a C compiler to build.<br>
@@ -530,13 +557,37 @@
     <div id="backend-info-snap7" class="form-tips s7c-tip" style="display:none;">
       <b>snap7:</b> Native C library via node-snap7 &mdash; supports all features including fast block listing, SZL reads, and CPU diagnostics. Requires a C compiler for installation.
     </div>
+    <div id="backend-info-sinumerik" class="form-tips s7c-tip" style="display:none;">
+      <b>SINUMERIK:</b> Reads and writes NC variables (<code>/Channel/State/actParts</code>, <code>NCK:C1/SMA/2/1:LREAL</code>) and the PLC's memory over S7comm, pure JS. The NCK of an 840D sl is rack 0, <b>slot 4</b> (its PLC slot 2); an 828D needs TSAPs local <code>0x0400</code>, remote <code>0x0D04</code>.
+    </div>
+    <div id="backend-info-fetchwrite" class="form-tips s7c-tip" style="display:none;">
+      <b>FETCH/WRITE:</b> The S5 protocol of CP 1430 TCP, S5 Ethernet gateways and S7 CPs (CP 343-1, 443-1, 1543-1). <b>Port</b> is the CP's FETCH PASSIVE connection, <b>Write port</b> its WRITE PASSIVE one (empty: read only). DBs are addressed in words: on an S7 CP untick "S7 addressing mode". DB1 to DB255.
+    </div>
+    <div id="backend-info-webapi" class="form-tips s7c-tip" style="display:none;">
+      <b>Web API:</b> S7-1500 (FW V2.8+) and S7-1200 tags by name, optimized blocks included: <code>"MyDB".speed</code>. Needs the web server on, the tags "Accessible from HMI/OPC UA/Web API", and a user with the rights in the CPU's user management. Slower than S7comm: for values that change fast, poll less often.
+    </div>
   </div>
-  <div class="form-row">
+  <div class="form-row fetchwrite-row" style="display:none;">
+    <label for="node-config-input-writePort"><i class="fa fa-plug"></i> Write port</label>
+    <input type="text" id="node-config-input-writePort" placeholder="2001 (empty: read only)">
+  </div>
+  <div class="form-row webapi-row" style="display:none;">
+    <label for="node-config-input-user"><i class="fa fa-user"></i> User</label>
+    <input type="text" id="node-config-input-user" placeholder="Anonymous">
+  </div>
+  <div class="form-row password-row">
     <label for="node-config-input-password"><i class="fa fa-lock"></i> Password</label>
     <input type="password" id="node-config-input-password" placeholder="Session password (optional)">
   </div>
-  <div class="form-tips s7c-tip">
-    <small>PLC session password. Only used with the <b>snap7</b> backend.</small>
+  <div class="form-tips s7c-tip password-row">
+    <small><b>snap7:</b> the CPU's session password. <b>Web API:</b> the user's password.</small>
+  </div>
+  <div class="form-row webapi-row" style="display:none;">
+    <label for="node-config-input-tlsFingerprint"><i class="fa fa-certificate"></i> Certificate</label>
+    <input type="text" id="node-config-input-tlsFingerprint" placeholder="SHA-256 fingerprint of the PLC's certificate">
+  </div>
+  <div class="form-tips s7c-tip webapi-row" style="display:none;">
+    <small>A PLC's own certificate is trusted by its SHA-256 fingerprint. Leave it empty and deploy: the connection error names the PLC's fingerprint, to check (against TIA Portal or the browser) and paste here. Empty, only a certificate signed by a CA Node-RED trusts is accepted.</small>
   </div>
   <div class="form-row tsap-row">
     <label for="node-config-input-localTSAP"><i class="fa fa-exchange"></i> Local TSAP</label>
@@ -608,7 +659,13 @@
     <dt>Host <span class="property-type">string | env</span></dt>
     <dd>IP address or hostname of the PLC</dd>
     <dt>Port <span class="property-type">number | env</span></dt>
-    <dd>TCP port (default: 102)</dd>
+    <dd>TCP port: 102 for S7comm (nodes7, snap7, SINUMERIK), 443 for the Web API, the FETCH connection's port for FETCH/WRITE</dd>
+    <dt class="optional">Write port <span class="property-type">number</span></dt>
+    <dd>FETCH/WRITE only: the port of the CP's WRITE PASSIVE connection. Empty, the connection only reads.</dd>
+    <dt class="optional">User / Password <span class="property-type">string</span></dt>
+    <dd>Web API: the user to log in as, <code>Anonymous</code> (FW V3.1 and later; <code>Everybody</code> before) when empty. snap7: the password is the CPU's session password.</dd>
+    <dt class="optional">Certificate <span class="property-type">string</span></dt>
+    <dd>Web API only: the SHA-256 fingerprint of the PLC's certificate (64 hex digits, colons allowed). It is checked before anything is sent.</dd>
     <dt>Rack / Slot <span class="property-type">number | env</span></dt>
     <dd>PLC rack and slot numbers. Choosing a PLC type fills in its usual slot, unless the slot is set from an environment variable.</dd>
     <dt class="optional">Local / Remote TSAP <span class="property-type">string | env</span></dt>
@@ -616,7 +673,7 @@
     <dt>Environment variables</dt>
     <dd>Host, port, rack, slot, the TSAPs, timeouts and reconnect intervals can each be set directly or, by switching the field to <b>env</b>, from the named environment variable (Node-RED's global or flow environment variables, or the process environment). An unset variable, or a non-numeric one for a numeric field, stops the connection and is reported as a config error rather than falling back to a default.</dd>
     <dt>PLC Type <span class="property-type">select</span></dt>
-    <dd>S7-200, S7-300, S7-400, S7-1200, S7-1500, or LOGO</dd>
+    <dd>S7-200, S7-200 SMART, S7-300, S7-400, S7-1200, S7-1500, LOGO, SINUMERIK (slot 4, the NCK of an 840D sl) or S5. It sets the usual slot.</dd>
     <dt>Backend <span class="property-type">select</span></dt>
     <dd>Communication library to use</dd>
     <dt>LINT/ULINT as <span class="property-type">select</span></dt>
@@ -669,17 +726,20 @@
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">Simulator</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">nodes7</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">snap7</th>
+        <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">SINUMERIK</th>
+        <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">FETCH/WRITE</th>
+        <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">Web API</th>
       </tr>
     </thead>
     <tbody>
-      <tr><td style="padding:3px 8px;">Language</td><td style="text-align:center;">JS (built-in)</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Native C</td></tr>
-      <tr><td style="padding:3px 8px;">Requires PLC</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td></tr>
-      <tr><td style="padding:3px 8px;">Requires C compiler</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td></tr>
-      <tr><td style="padding:3px 8px;">Read / Write</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td></tr>
-      <tr><td style="padding:3px 8px;">Trigger (polling)</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td></tr>
-      <tr><td style="padding:3px 8px;">Browse (block listing)</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Native API (fast)</td></tr>
-      <tr><td style="padding:3px 8px;">SZL / CPU diagnostics</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td></tr>
-      <tr><td style="padding:3px 8px;">Best for</td><td style="text-align:center;">Development</td><td style="text-align:center;">Production (easy setup)</td><td style="text-align:center;">Production (full features)</td></tr>
+      <tr><td style="padding:3px 8px;">Language</td><td style="text-align:center;">JS (built-in)</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Native C</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td></tr>
+      <tr><td style="padding:3px 8px;">Requires PLC</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td></tr>
+      <tr><td style="padding:3px 8px;">Requires C compiler</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td></tr>
+      <tr><td style="padding:3px 8px;">Read / Write</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">NC variables, DB/M/I/Q</td><td style="text-align:center;">DB/M/I/Q/C/T</td><td style="text-align:center;">Tags by name</td></tr>
+      <tr><td style="padding:3px 8px;">Trigger (polling)</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes (slower)</td></tr>
+      <tr><td style="padding:3px 8px;">Browse (block listing)</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Native API (fast)</td><td style="text-align:center;">Named NC variables</td><td style="text-align:center;">No</td><td style="text-align:center;">Tags by name</td></tr>
+      <tr><td style="padding:3px 8px;">SZL / CPU diagnostics</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Mode, clock, diagnostic buffer</td></tr>
+      <tr><td style="padding:3px 8px;">Best for</td><td style="text-align:center;">Development</td><td style="text-align:center;">Production (easy setup)</td><td style="text-align:center;">Production (full features)</td><td style="text-align:center;">Machine tools</td><td style="text-align:center;">S5 and older plants</td><td style="text-align:center;">Optimized blocks</td></tr>
     </tbody>
   </table>
   <p style="margin-top:8px;"><b>Recommendation:</b> Use <b>nodes7</b> if you just need Read/Write/Trigger &mdash; it works everywhere without compilation.
@@ -687,6 +747,19 @@
   Use <b>Simulator</b> for development and testing without a PLC.</p>
   <p><code>node-snap7</code> is listed as an optional dependency. If compilation fails during <code>npm install</code>,
   the package still installs successfully &mdash; only the snap7 backend will be unavailable.</p>
+  <h3>SINUMERIK</h3>
+  <p>The NCK is its own S7comm partner, next to the PLC:</p>
+  <ul>
+    <li><b>840D sl:</b> rack 0, slot 4 (the PLC is slot 2). On X120 (192.168.214.1) directly; on X130 open TCP port 102 in the NCU's firewall.</li>
+    <li><b>840D powerline</b> behind an Ethernet/MPI gateway: slot 3 (the PLC is slot 2).</li>
+    <li><b>828D:</b> TSAPs local <code>0x0400</code>, remote <code>0x0D04</code>.</li>
+    <li><b>SINUMERIK ONE:</b> its PLC is an S7-1500 (snap7 or the Web API); NCK access is not verified.</li>
+  </ul>
+  <p>NC variables are written by Siemens name (<code>/Channel/State/actParts</code>, <code>/Channel/Spindle/actSpeed[u1,2]</code>) or in the raw form <code>NCK:&lt;area&gt;&lt;unit&gt;/&lt;module&gt;/&lt;column&gt;/&lt;line&gt;:&lt;type&gt;</code>, e.g. <code>NCK:C1/SMA/2/1:LREAL</code> (machine position of axis 1, channel 1). See the README for the list.</p>
+  <h3>FETCH/WRITE</h3>
+  <p>Configure the CP with two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own port (e.g. 2000 and 2001); on an S7 CP untick "S7 addressing mode" so DBs are addressed in words. On a CP 1543-1, enable PUT/GET in the CPU too. An S5 floating point value is read and written with the type <code>KG</code> (<code>DB10,KG4</code>).</p>
+  <h3>Web API</h3>
+  <p>In TIA Portal: enable the web server on the interface, add a user with the rights it needs ("read tags", "write tags", "change operating mode", ...), and tick "Accessible from HMI/OPC UA/Web API" on each tag. Tags are written as in TIA Portal: <code>"MyDB".motor.speed</code>, <code>"MyDB".list[3]</code>, <code>"StartButton"</code>.</p>
   <h3>TSAP Configuration (LOGO)</h3>
   <p>For Siemens LOGO PLCs, use TSAP addresses instead of rack/slot:</p>
   <ul>

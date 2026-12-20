@@ -58,7 +58,7 @@ describe('s7-config node', () => {
 
   it('registers the s7-config type', () => {
     expect(registeredType).toBe('s7-config');
-    expect(mockRED.nodes.registerType).toHaveBeenCalledWith('s7-config', expect.any(Function), { credentials: { password: { type: 'password' } } });
+    expect(mockRED.nodes.registerType).toHaveBeenCalledWith('s7-config', expect.any(Function), { credentials: { user: { type: 'text' }, password: { type: 'password' } } });
   });
 
   it('registers HTTP admin endpoints with permission middleware', () => {
@@ -161,6 +161,50 @@ describe('s7-config node', () => {
       expect(nodeContext.s7Config.host).toBe('192.168.0.1');
       expect(nodeContext.s7Config.port).toBe(102);
       expect(nodeContext.s7Config.backend).toBe('nodes7');
+    });
+
+    describe('backend settings', () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const build = (config: Record<string, unknown>, credentials?: Record<string, string>): any => {
+        const node = Object.assign(new EventEmitter(), {
+          log: jest.fn(), warn: jest.fn(), error: jest.fn(), status: jest.fn(), credentials,
+        });
+        constructorFn.call(node, { id: 'cfgBackend', type: 's7-config', host: '10.0.0.1', autoConnect: false, ...config });
+        return node;
+      };
+
+      it('defaults the port to the protocol\'s: 443 for the Web API, 2000 for FETCH/WRITE', () => {
+        expect(build({ backend: 'webapi' }).s7Config.port).toBe(443);
+        expect(build({ backend: 'fetchwrite' }).s7Config.port).toBe(2000);
+        expect(build({ backend: 'sinumerik' }).s7Config.port).toBe(102);
+        expect(build({ backend: 'webapi', port: 8443 }).s7Config.port).toBe(8443);
+      });
+
+      it('passes the FETCH/WRITE write port, only to that backend', () => {
+        expect(build({ backend: 'fetchwrite', writePort: '2001' }).s7Config.writePort).toBe(2001);
+        expect(build({ backend: 'fetchwrite', writePort: '' }).s7Config.writePort).toBeUndefined();
+        expect(build({ backend: 'nodes7', writePort: '2001' }).s7Config.writePort).toBeUndefined();
+        const bad = build({ backend: 'fetchwrite', writePort: '70000' });
+        expect(bad.configError).toBe('invalid write port: 70000');
+      });
+
+      it('logs in to the Web API as Anonymous unless a user is set', () => {
+        expect(build({ backend: 'webapi' }).s7Config).toMatchObject({ user: 'Anonymous', password: undefined });
+        expect(build({ backend: 'webapi' }, { user: ' op ', password: 'pw' }).s7Config).toMatchObject({ user: 'op', password: 'pw' });
+        expect(build({ backend: 'snap7' }, { user: 'op', password: 'pw' }).s7Config.user).toBeUndefined();
+      });
+
+      it('checks the certificate fingerprint', () => {
+        const fp = 'AB:'.repeat(31) + 'AB';
+        expect(build({ backend: 'webapi', tlsFingerprint: ` ${fp} ` }).s7Config.tlsFingerprint).toBe(fp);
+        expect(build({ backend: 'webapi', tlsFingerprint: '' }).s7Config.tlsFingerprint).toBeUndefined();
+        expect(build({ backend: 'webapi', tlsFingerprint: 'AB:CD' }).configError).toMatch(/invalid certificate fingerprint/);
+      });
+
+      it('sets the usual slot for the new PLC types', () => {
+        expect(build({ plcType: 'SINUMERIK' }).s7Config.slot).toBe(4);
+        expect(build({ plcType: 'S7-200 SMART' }).s7Config.slot).toBe(1);
+      });
     });
 
     describe('auto connect and dynamic control', () => {
@@ -665,6 +709,44 @@ describe('s7-config node', () => {
 
       afterEach(async () => {
         await connMgr.disconnect();
+      });
+
+      it('lists tags by name, with values, from a backend that has them (Web API)', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (mockBackend as any).browseTags = jest.fn(async () => [
+          { name: '"Data"', dataType: 'DB', hasChildren: true, readOnly: false },
+          { name: '"Data".speed', dataType: 'Real', hasChildren: false, readOnly: false },
+          { name: '"Data".id', dataType: 'Int', hasChildren: false, readOnly: true },
+        ]);
+        mockBackend.readValues = { '"Data".speed': 12.5, '"Data".id': 3 };
+        mockRED.nodes.getNode.mockReturnValue({ connectionManager: connMgr, s7Config: { backend: 'webapi' } });
+
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        await handler({ params: { id: 'config1' } }, res);
+
+        expect(res.json).toHaveBeenCalledWith({
+          addresses: [
+            { address: '"Data"', type: 'DB', size: 0 },
+            { address: '"Data".speed', type: 'Real', size: 0, value: 12.5 },
+            { address: '"Data".id', type: 'Int', size: 0, info: 'read-only', value: 3 },
+          ],
+        });
+        // Only the tags that hold a value are read, in one request
+        expect(mockBackend.readCalls).toHaveLength(1);
+        expect(mockBackend.readCalls[0].map((i) => i.name)).toEqual(['"Data".speed', '"Data".id']);
+        expect(mockBackend.rawReadCalls).toHaveLength(0);
+      });
+
+      it('lists the named NC variables for the sinumerik backend', async () => {
+        mockBackend.readValues = { '/Channel/State/actParts': 41 };
+        mockRED.nodes.getNode.mockReturnValue({ connectionManager: connMgr, s7Config: { backend: 'sinumerik' } });
+
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        await handler({ params: { id: 'config1' } }, res);
+
+        const addresses = res.json.mock.calls[0][0].addresses;
+        expect(addresses).toContainEqual({ address: '/Channel/State/actParts', type: 'LREAL', size: 0, info: 'NC variable', value: 41 });
+        expect(addresses).toContainEqual(expect.objectContaining({ address: '/Channel/ProgramPointer/progName', type: 'STRING32' }));
       });
 
       it('browses with snap7 backend using listBlocksOfType and getBlockInfo', async () => {

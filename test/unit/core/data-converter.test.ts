@@ -719,3 +719,46 @@ describe('data-converter', () => {
     });
   });
 });
+
+describe('KG (S5 floating point)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { readValue, writeValue } = require('../../../src/core/data-converter');
+  const encode = (v: number): string => {
+    const buf = Buffer.alloc(4);
+    writeValue(buf, 0, 'KG', v);
+    return buf.toString('hex');
+  };
+  const decode = (hex: string): number => readValue(Buffer.from(hex, 'hex'), 0, 'KG');
+
+  it('decodes exponent and mantissa, both two\'s complement', () => {
+    expect(decode('02500000')).toBe(2.5); // 0.625 * 2^2
+    expect(decode('01400000')).toBe(1);
+    expect(decode('00800000')).toBe(-1);
+    expect(decode('80000000')).toBe(0);
+    expect(decode('ff600000')).toBe(0.375); // 0.75 * 2^-1
+    // The documented limits: (1 - 2^-23) * 2^127 and 2^-129
+    expect(decode('7f7fffff')).toBe((1 - 2 ** -23) * 2 ** 127);
+    expect(decode('80400000')).toBe(2 ** -129);
+  });
+
+  it('encodes normalized', () => {
+    expect(encode(2.5)).toBe('02500000');
+    expect(encode(1)).toBe('01400000');
+    expect(encode(-1)).toBe('00800000');
+    expect(encode(0)).toBe('80000000');
+    expect(encode(0.375)).toBe('ff600000');
+  });
+
+  it('round-trips values within the 24-bit mantissa', () => {
+    for (const v of [123.456, -123.456, 1e-20, -7.5e15, 0.1, -0.5, 1e38]) {
+      const back = decode(encode(v));
+      expect(Math.abs(back - v)).toBeLessThanOrEqual(Math.abs(v) * 2 ** -22);
+    }
+  });
+
+  it('refuses what KG cannot hold', () => {
+    expect(() => encode(1e39)).toThrow(/out of range for KG/);
+    expect(() => encode(Number.NaN)).toThrow(/KG needs a number/);
+    expect(encode(1e-45)).toBe('80000000');
+  });
+});

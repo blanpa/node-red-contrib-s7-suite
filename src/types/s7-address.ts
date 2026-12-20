@@ -23,7 +23,11 @@ export type S7DataType =
   | 'DTL'
   | 'DTLZ'
   | 'S5TIME'
-  | 'WSTRING';
+  // S5 floating point (4 bytes), for S5 PLCs over FETCH/WRITE
+  | 'KG'
+  | 'WSTRING'
+  // A PLC tag by name (area SYM): its type is whatever the PLC says
+  | 'VARIANT';
 
 /**
  * How LINT and ULINT values are returned: a JS number (exact only up to 2^53), a BigInt, or a
@@ -31,10 +35,14 @@ export type S7DataType =
  */
 export type Int64Mode = 'number' | 'bigint' | 'string';
 
-export type S7AreaType = 'DB' | 'M' | 'I' | 'Q' | 'C' | 'T';
+/**
+ * DB, M, I, Q, C and T are memory areas. NCK is a SINUMERIK NC variable (sinumerik backend) and
+ * SYM a PLC tag by name (Web API backend); neither has an area code.
+ */
+export type S7AreaType = 'DB' | 'M' | 'I' | 'Q' | 'C' | 'T' | 'NCK' | 'SYM';
 
 /** Snap7 area codes for each S7 memory area */
-export const AREA_CODE_MAP: Record<S7AreaType, number> = {
+export const AREA_CODE_MAP: Partial<Record<S7AreaType, number>> = {
   DB: 0x84,
   M: 0x83,
   I: 0x81,
@@ -42,6 +50,18 @@ export const AREA_CODE_MAP: Record<S7AreaType, number> = {
   C: 0x1c,
   T: 0x1d,
 };
+
+/** A SINUMERIK NC variable, as the S7comm item addresses it (see core/nck.ts) */
+export interface NckAddress {
+  /** 0 N (NCK), 1 B (mode group), 2 C (channel), 3 A (axis), 4 T (tool), 5 V (feed drive), 6 H (main drive), 7 M (MMC) */
+  area: number;
+  unit: number;
+  module: number;
+  column: number;
+  /** The first line, from 1 */
+  line: number;
+  lineCount: number;
+}
 
 export interface S7Address {
   area: S7AreaType;
@@ -51,6 +71,10 @@ export interface S7Address {
   bitOffset: number;
   arrayLength?: number;
   stringLength?: number;
+  /** area SYM: the tag name, e.g. "Motor".speed */
+  symbol?: string;
+  /** area NCK: the NC variable */
+  nck?: NckAddress;
 }
 
 export interface S7StructField {

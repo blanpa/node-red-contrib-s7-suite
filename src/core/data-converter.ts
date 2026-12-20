@@ -137,6 +137,45 @@ function writeDTL(buffer: Buffer, offset: number, p: DateParts): void {
   buffer.writeUInt32BE(p.ms * 1e6, offset + 8);
 }
 
+/**
+ * KG, the S5 floating point format: an 8-bit two's complement exponent, then a 24-bit two's
+ * complement mantissa, value = mantissa / 2^23 * 2^exponent. A normalized mantissa is 0.5 to 1
+ * (positive) or -1 to -0.5 (negative), which spans 2^-129 to (1 - 2^-23) * 2^127.
+ */
+function readKG(buffer: Buffer, offset: number): number {
+  const exponent = buffer.readInt8(offset);
+  const mantissa = (buffer.readUInt32BE(offset) << 8) >> 8;
+  return (mantissa / 0x800000) * 2 ** exponent;
+}
+
+function writeKG(buffer: Buffer, offset: number, value: unknown): void {
+  const v = Number(value);
+  if (!Number.isFinite(v)) {
+    throw new S7Error(S7ErrorCode.WRITE_FAILED, `KG needs a number; got ${String(value)}`);
+  }
+  if (v === 0) {
+    buffer.writeUInt32BE(0x80000000, offset); // the smallest exponent, mantissa 0
+    return;
+  }
+  // Normalize: 0.5 <= m < 1 for a positive value, -1 <= m < -0.5 for a negative one
+  let exponent = Math.ceil(Math.log2(Math.abs(v)));
+  let m = v / 2 ** exponent;
+  while (Math.abs(m) >= 1 && !(m === -1)) { exponent++; m /= 2; }
+  while (m > 0 ? m < 0.5 : m >= -0.5) { exponent--; m *= 2; }
+  let mantissa = Math.round(m * 0x800000);
+  if (mantissa === 0x800000) { mantissa = 0x400000; exponent++; }
+  if (mantissa === -0x400000) { mantissa = -0x800000; exponent--; }
+  if (exponent > 127) {
+    throw new S7Error(S7ErrorCode.WRITE_FAILED, `${v} is out of range for KG (largest about 1.7e38)`);
+  }
+  if (exponent < -128) {
+    buffer.writeUInt32BE(0x80000000, offset); // too small: zero
+    return;
+  }
+  buffer.writeInt8(exponent, offset);
+  buffer.writeUIntBE(mantissa & 0xffffff, offset + 1, 3);
+}
+
 /** Returns the byte length for a given S7 data type. */
 export function byteLength(dataType: S7DataType, stringLength?: number): number {
   switch (dataType) {
@@ -157,6 +196,7 @@ export function byteLength(dataType: S7DataType, stringLength?: number): number 
     case 'UDINT':
     case 'TIME':
     case 'TIME_OF_DAY':
+    case 'KG':
       return 4;
     case 'LREAL':
     case 'LINT':
@@ -172,6 +212,8 @@ export function byteLength(dataType: S7DataType, stringLength?: number): number 
       return (stringLength ?? 254) + 2;
     case 'WSTRING':
       return (stringLength ?? 254) * 2 + 4;
+    case 'VARIANT':
+      throw new S7Error(S7ErrorCode.INVALID_DATA_TYPE, 'A PLC tag given by name has no fixed size; it needs the Web API backend');
   }
 }
 
@@ -257,6 +299,8 @@ export function readValue(
       return fromParts(readDTL(buffer, offset), false);
     case 'DTLZ':
       return fromParts(readDTL(buffer, offset), true);
+    case 'KG':
+      return readKG(buffer, offset);
     case 'S5TIME': {
       const raw = buffer.readUInt16BE(offset);
       const timeBase = (raw >> 12) & 0x03;
@@ -497,6 +541,9 @@ export function writeValue(buffer: Buffer, offset: number, dataType: S7DataType,
       break;
     case 'DTLZ':
       writeDTL(buffer, offset, dateIn(value, dataType, true, 1970, 2262));
+      break;
+    case 'KG':
+      writeKG(buffer, offset, value);
       break;
     case 'S5TIME': {
       const totalMs = Math.max(0, Number(value));

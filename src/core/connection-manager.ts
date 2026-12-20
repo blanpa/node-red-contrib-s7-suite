@@ -6,6 +6,8 @@ import { S7Error, S7ErrorCode } from '../utils/error-codes';
 
 interface QueueEntry {
   execute: () => Promise<unknown>;
+  /** Overrides the request timeout for this entry */
+  timeoutMs?: number;
   resolve: (value: unknown) => void;
   reject: (reason: unknown) => void;
 }
@@ -141,12 +143,21 @@ export class ConnectionManager extends EventEmitter {
     return this.enqueue(() => this.backend.readRawArea(area, dbNumber, start, length)) as Promise<Buffer>;
   }
 
+  /**
+   * Queues any other backend request (CPU control, diagnostics, a block upload, ...) with the reads
+   * and writes, so it never runs alongside one: snap7 refuses a second job while one is pending.
+   * `timeoutMs` overrides the request timeout for a request known to take longer.
+   */
+  async execute<T>(operation: (backend: IS7Backend) => Promise<T>, timeoutMs?: number): Promise<T> {
+    return this.enqueue(() => operation(this.backend), timeoutMs) as Promise<T>;
+  }
+
   /** Returns the underlying S7 backend instance. */
   getBackend(): IS7Backend {
     return this.backend;
   }
 
-  private enqueue(execute: () => Promise<unknown>): Promise<unknown> {
+  private enqueue(execute: () => Promise<unknown>, timeoutMs?: number): Promise<unknown> {
     if (this.state !== 'connected') {
       return Promise.reject(new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected'));
     }
@@ -156,7 +167,7 @@ export class ConnectionManager extends EventEmitter {
     }
 
     return new Promise((resolve, reject) => {
-      this.queue.push({ execute, resolve, reject });
+      this.queue.push({ execute, timeoutMs, resolve, reject });
       this.processQueue();
     });
   }
@@ -172,7 +183,7 @@ export class ConnectionManager extends EventEmitter {
       if (!entry) break;
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       try {
-        const timeoutMs = this.config.requestTimeout ?? 3000;
+        const timeoutMs = entry.timeoutMs ?? this.config.requestTimeout ?? 3000;
         const result = await Promise.race([
           entry.execute(),
           new Promise((_resolve, reject) => {

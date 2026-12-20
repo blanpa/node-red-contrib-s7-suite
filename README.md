@@ -14,6 +14,9 @@ s7-suite is a TypeScript-based Node-RED package for communicating with Siemens S
 - `nodes7` — pure JavaScript, no native compilation required
 - `node-snap7` — native Snap7 library, enables advanced features like block listing, SZL reads, and CPU control
 - `sim` — built-in simulator generating dynamic values (sine waves, counters, sawtooth signals) for development without a physical PLC
+- `sinumerik` — SINUMERIK 840D sl / 840D powerline / 828D: NC variables (axis positions, part counters, program, overrides) over our own S7comm client, pure JavaScript
+- `fetchwrite` — FETCH/WRITE, the S5 protocol: SIMATIC S5 with CP 1430 TCP, S5 Ethernet gateways, and S7 CPs (CP 343-1, CP 443-1, CP 1543-1)
+- `webapi` — the S7-1500 / S7-1200 Web API (JSON-RPC over HTTPS): tags by name, optimized blocks included
 
 **Flexible address formats** — Write addresses in the style you prefer: nodes7-style (`DB1,REAL0`), IEC-style (`DB1.DBD0`), or area-style (`MW4`, `I0.1`, `QD8`). The address parser handles conversion transparently. See [Addresses and data types](#addresses-and-data-types).
 
@@ -36,11 +39,26 @@ s7-suite is a TypeScript-based Node-RED package for communicating with Siemens S
 - **s7-write** — Write single values, arrays, strings or whole structs to PLC memory areas, with dynamic address via `msg.topic`
 - **s7-trigger** — Polling with edge detection and deadband filtering
 - **s7-browse** — Discover PLC data blocks with category filtering and search; supports both live PLC and offline `.cfg` import
-- **s7-control** — CPU control actions: Start, Stop, Cold Start (snap7 backend only)
+- **s7-control** — CPU functions: start, stop, cold start, operating mode, CPU info, PLC clock, diagnostic buffer and block upload (snap7; mode, start/stop, clock and diagnostic buffer also over the Web API)
 
 ### Supported PLCs
 
-S7-200, S7-300, S7-400, S7-1200, S7-1500, LOGO!
+S7-200, S7-200 SMART, S7-300, S7-400, S7-1200, S7-1500, LOGO!, ET 200SP CPUs and S7-compatible CPUs over S7comm (PUT/GET).
+SINUMERIK 840D sl, 840D powerline and 828D: the NCK with the `sinumerik` backend, the PLC part with nodes7 or snap7 (slot 2).
+SIMATIC S5 and S7 CPs over FETCH/WRITE. S7-1500 and S7-1200 with optimized blocks over the Web API.
+
+| What | Backend | Connect with |
+|------|---------|--------------|
+| S7-300 / 400, ET 200 CPUs | nodes7, snap7 | rack 0, slot 2 (S7-400: slot 3 or as configured) |
+| S7-1200 / 1500, absolute addresses | nodes7, snap7 | rack 0, slot 1; PUT/GET enabled, DBs without optimized access |
+| S7-1200 / 1500, tags by name | webapi | port 443, a user (or Anonymous) and the certificate's fingerprint |
+| S7-200 SMART | nodes7, snap7 | rack 0, slot 1 |
+| S7-200, LOGO! | nodes7, snap7 | TSAPs (LOGO!: local `0x0100`, remote `0x0200`) |
+| SINUMERIK 840D sl NCK | sinumerik | rack 0, slot 4 (X120 at 192.168.214.1, or X130 with TCP 102 opened) |
+| SINUMERIK 840D powerline NCK | sinumerik | slot 3, through an Ethernet/MPI gateway |
+| SINUMERIK 828D NCK | sinumerik | TSAPs local `0x0400`, remote `0x0D04` |
+| S5 with CP 1430 TCP, S5 gateways | fetchwrite | the FETCH and WRITE ports |
+| S7 CP with FETCH/WRITE | fetchwrite | the FETCH and WRITE ports, "S7 addressing mode" unticked |
 
 ### Backends
 
@@ -49,6 +67,60 @@ S7-200, S7-300, S7-400, S7-1200, S7-1500, LOGO!
 | nodes7 | `nodes7` | Pure JavaScript, no native compilation needed |
 | snap7 | `node-snap7` | Native library via Snap7, optional |
 | sim | built-in | Simulation backend for development and testing |
+| sinumerik | built-in | SINUMERIK NC variables and PLC memory over S7comm, pure JavaScript |
+| fetchwrite | built-in | FETCH/WRITE (S5 protocol), pure JavaScript |
+| webapi | built-in | S7-1500 / S7-1200 Web API, pure JavaScript |
+
+**What none of them does:** S7comm-Plus, the protocol TIA Portal speaks to an S7-1200/1500. Optimized blocks are reached through the Web API (or OPC UA, with another package) instead. S5 over AS511 (the programming port) or H1 needs a gateway to Ethernet that offers FETCH/WRITE or S7comm.
+
+#### SINUMERIK
+
+The NCK is a separate S7comm partner next to the PLC. NC variables can be written by their Siemens name:
+
+| Variable | Type | Meaning |
+|----------|------|---------|
+| `/Channel/State/actParts` · `totalParts` · `reqParts` | LREAL | part counters |
+| `/Channel/State/feedRateIpoOvr` · `rapFeedRateOvr` | LREAL | feed and rapid override (%) |
+| `/Channel/State/chanStatus` · `progStatus` | WORD | channel and program state |
+| `/Channel/State/actTNumber` | WORD | active tool |
+| `/Channel/State/actProgNetTime` | LREAL | program run time (s) |
+| `/Channel/Spindle/actSpeed` · `speedOvr` · `turnState` | LREAL / WORD | spindle |
+| `/Channel/ProgramPointer/progName` | STRING | program running |
+| `/Channel/ProgramInfo/workPandProgName` · `selectedWorkPProg` | STRING | selected program |
+| `/Channel/ProgramInfo/msg` | STRING | program message |
+| `/Channel/Configuration/numMachAxes` | WORD | number of axes |
+| `/Bag/State/opMode` | WORD | mode group operating mode |
+| `/Nck/State/numAlarms` | WORD | pending alarms |
+| `/Nck/Configuration/nckType` · `nckVersion` | WORD / LREAL | NCK type and version |
+
+A unit (channel, spindle) and a line go in brackets: `/Channel/Spindle/actSpeed[u1,2]` is spindle 2 of channel 1, `[3]` is line 3 of unit 1.
+
+Anything else is written in the raw form `NCK:<area><unit>/<module>/<column>/<line>[-<last line>]:<type>`:
+
+- area: `N` (NCK), `B` (mode group), `C` (channel), `A` (axis), `T` (tool), `V`, `H` (drive), `M`
+- module: by name (`SMA`, `SGA`, `SEMA`, `SSP`, `SPARP`, `S`, `Y`, `M`, `SALA`, ...) or number (`0x74`)
+- type: `BOOL`, `BYTE`, `WORD`, `INT`, `DWORD`, `DINT`, `REAL`, `LREAL`, `LINT`, `ULINT`, `STRING<length>`
+
+For example `NCK:C1/SMA/2/1:LREAL` is the machine position of axis 1 in channel 1, `NCK:C1/SGA/2/1-3:LREAL` the work positions of axes 1 to 3 (an array), `NCK:C1/SEMA/0x0A/1:LREAL` the following error of axis 1. The column and module numbers are those of the Siemens NC variable lists.
+
+#### FETCH/WRITE
+
+The CP gets two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own port: **Port** is the FETCH one, **Write port** the WRITE one (leave it empty to only read). DBs are addressed in data words on the wire: on an S7 CP untick "S7 addressing mode". The addresses stay the usual byte addresses (`DB10,INT6`, `MW4`); a byte or bit inside a word is read from the whole word and written back with the other byte unchanged. DB1 to DB255, M, I, Q, C and T. The S5 floating point format is the type `KG` (`DB10,KG4`, 4 bytes). No block listing, no SZL, no CPU control.
+
+#### Web API
+
+The S7-1500 (FW V2.8 and later) and S7-1200 Web API reads and writes tags by name, with optimized block access. In TIA Portal: enable the web server, add a user with the rights it needs (or allow the anonymous user), and tick **Accessible from HMI/OPC UA/Web API** on each tag. Tags are written as in TIA Portal:
+
+```
+"MyDB".motor.speed
+"MyDB"."name with spaces"
+"MyDB".list[3]
+"StartButton"
+```
+
+The PLC's certificate is usually its own. Leave **Certificate** empty and deploy: the connection error names its SHA-256 fingerprint, which you check and paste into the field. From then on that certificate, and only that one, is trusted, and it is checked before the password is sent. The PLC ends a session after about two idle minutes; the backend pings while idle and logs in again when needed.
+
+Values come as the Web API gives them: 64-bit integers as decimal strings, structured types as objects. A request takes longer than over S7comm: poll fewer tags, less often. `s7-browse` lists the tags by name with their values.
 
 ### Addresses and data types
 
@@ -90,6 +162,9 @@ Writing bits changes only those bits. For a bit array, both backends read the by
 | `TIME`, `TIME_OF_DAY` | 4 bytes | number (ms) | snap7 only |
 | `S5TIME` | 2 bytes | number (ms) | snap7 only |
 | `DATE_AND_TIME` | 8 bytes | ISO string (UTC) | snap7 only |
+| `KG` | 4 bytes | number — the S5 floating point format | snap7 only |
+
+The `sinumerik` and `fetchwrite` backends read and write every type as snap7 does. The `webapi` backend takes tag names instead of addresses, and NC variables need the `sinumerik` backend: either one is refused by the other backends with a message that says which backend it needs.
 
 The `sim` backend supports every type. Counters and timers (`C1`, `T2`) also need the snap7 backend. On the nodes7 backend an unsupported type is reported as an error that names the address, never as a silent `null`.
 

@@ -1,6 +1,6 @@
 import { NodeAPI, Node, NodeDef, NodeMessage } from 'node-red';
 import { S7ConfigNode } from '../s7-config/s7-config-types';
-import { parseAddress, toNodes7Address, splitAddresses } from '../../core/address-parser';
+import { parseAddress, rawAreaOnly, toNodes7Address, splitAddresses } from '../../core/address-parser';
 import { S7ReadItem, S7ReadResult, S7StructField, AREA_CODE_MAP } from '../../types/s7-address';
 import { readValue, byteLength } from '../../core/data-converter';
 import { createStatusUpdater } from '../shared/status-helper';
@@ -87,7 +87,7 @@ export = function (RED: NodeAPI): void {
           const parsed = parseAddress(address);
           const areaCode = AREA_CODE_MAP[parsed.area];
           if (areaCode === undefined) {
-            done(new Error(`Unsupported area: ${parsed.area}`));
+            done(new Error(rawAreaOnly(parsed.area, outputMode)));
             return;
           }
 
@@ -144,7 +144,7 @@ export = function (RED: NodeAPI): void {
           const validTypes: Set<string> = new Set([
             'BOOL', 'BYTE', 'WORD', 'DWORD', 'INT', 'DINT', 'REAL', 'LREAL', 'CHAR', 'STRING',
             'USINT', 'UINT', 'UDINT', 'LINT', 'ULINT',
-            'DATE', 'TIME', 'TIME_OF_DAY', 'DATE_AND_TIME', 'DT', 'DTZ', 'DTL', 'DTLZ', 'S5TIME',
+            'DATE', 'TIME', 'TIME_OF_DAY', 'DATE_AND_TIME', 'DT', 'DTZ', 'DTL', 'DTLZ', 'S5TIME', 'KG',
             'WSTRING',
           ]);
           for (const field of schema) {
@@ -165,7 +165,7 @@ export = function (RED: NodeAPI): void {
           const parsed = parseAddress(addressStr.trim());
           const areaCode = AREA_CODE_MAP[parsed.area];
           if (areaCode === undefined) {
-            done(new Error(`Unsupported area: ${parsed.area}`));
+            done(new Error(rawAreaOnly(parsed.area, outputMode)));
             return;
           }
 

@@ -1,8 +1,9 @@
 import { IS7Backend } from './s7-backend.interface';
 import { S7ConnectionConfig } from '../types/s7-connection';
-import { S7ReadItem, S7ReadResult, S7WriteItem, AREA_CODE_MAP } from '../types/s7-address';
 import { S7BlockInfo, S7BlockList, S7BlockType } from '../types/s7-browse';
-import { addressByteLength, readAddressValue, ReadOptions, stringWrite, writeAddressValue } from '../core/data-converter';
+import { CpuInfo, DiagnosticEntry, OperatingMode } from '../types/s7-cpu';
+import { parseDiagBuffer, SZL_DIAG_BUFFER } from '../core/diag-buffer';
+import { RawAreaBackend } from './raw-area-backend';
 import { S7Error, S7ErrorCode, describeError, describeRawRequest } from '../utils/error-codes';
 
 const BLOCK_TYPE_MAP: Record<S7BlockType, number> = {
@@ -23,10 +24,23 @@ const BLOCK_TYPE_MAP: Record<S7BlockType, number> = {
  */
 const LINK_ERROR_MASK = 0x000fffff;
 
-export class Snap7Backend implements IS7Backend {
+/** Room for the largest block FullUpload can return; node-snap7 hands back only what was uploaded. */
+const UPLOAD_BUFFER_SIZE = 1024 * 1024;
+
+/** node-snap7's PlcStatus values */
+const CPU_STATUS: Record<number, OperatingMode> = { 0x08: 'run', 0x04: 'stop' };
+
+/** node-snap7 pads its strings with NULs and spaces */
+const clean = (v: unknown): string | undefined => {
+  if (typeof v !== 'string') return undefined;
+  const text = v.replace(/\0/g, '').trim();
+  return text === '' ? undefined : text;
+};
+
+export class Snap7Backend extends RawAreaBackend implements IS7Backend {
   private client: any = null; // eslint-disable-line @typescript-eslint/no-explicit-any
   private connected = false;
-  private readOptions: ReadOptions = {};
+  protected readonly backendName = 'snap7';
 
   async connect(config: S7ConnectionConfig): Promise<void> {
     this.readOptions = { int64: config.int64As };
@@ -116,6 +130,12 @@ export class Snap7Backend implements IS7Backend {
     return this.connected;
   }
 
+  protected assertConnected(): void {
+    if (!this.client || !this.connected) {
+      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
+    }
+  }
+
   /** node-snap7 passes a numeric error code; ErrorText() gives e.g. "CPU : Address out of range". */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private describeError(err: unknown, client: any = this.client): string {
@@ -140,6 +160,31 @@ export class Snap7Backend implements IS7Backend {
     return fallback;
   }
 
+  /**
+   * Runs one node-snap7 call on the current client. A failure becomes an S7Error with `code`, or
+   * DISCONNECTED for a lost link (see codeFor), with `label` and snap7's text as the message.
+   */
+  private call<T>(
+    label: string,
+    code: S7ErrorCode,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    invoke: (client: any, callback: (err: unknown, result?: T) => void) => void,
+  ): Promise<T> {
+    if (!this.client || !this.connected) {
+      return Promise.reject(new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected'));
+    }
+    const client = this.client;
+    return new Promise<T>((resolve, reject) => {
+      invoke(client, (err, result) => {
+        if (err) {
+          reject(new S7Error(this.codeFor(client, err, code), `${label} failed: ${this.describeError(err, client)}`, err as Error));
+        } else {
+          resolve(result as T);
+        }
+      });
+    });
+  }
+
   /** Asks the CPU for its run/stop status: a small request that needs no valid address. */
   async ping(): Promise<void> {
     if (!this.client || !this.connected) {
@@ -155,82 +200,6 @@ export class Snap7Backend implements IS7Backend {
         }
       });
     });
-  }
-
-  async read(items: S7ReadItem[]): Promise<S7ReadResult[]> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
-    const results: S7ReadResult[] = [];
-
-    for (const item of items) {
-      try {
-        const addr = item.address;
-        const areaCode = AREA_CODE_MAP[addr.area];
-        if (areaCode === undefined) {
-          throw new S7Error(S7ErrorCode.READ_FAILED, `Unsupported area: ${addr.area}`);
-        }
-        const buffer = await this.readRawArea(areaCode, addr.dbNumber, addr.offset, addressByteLength(addr));
-        const value = readAddressValue(buffer, 0, addr, this.readOptions);
-
-        results.push({
-          name: item.name,
-          address: addr,
-          value,
-          quality: 'good',
-          timestamp: Date.now(),
-        });
-      } catch (err) {
-        // A lost link fails the whole read so the connection manager can reconnect;
-        // anything else is reported against this item only.
-        if (err instanceof S7Error && err.code === S7ErrorCode.DISCONNECTED) {
-          throw err;
-        }
-        results.push({
-          name: item.name,
-          address: item.address,
-          value: null,
-          quality: 'bad',
-          timestamp: Date.now(),
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-
-    return results;
-  }
-
-  async write(items: S7WriteItem[]): Promise<void> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
-    for (const item of items) {
-      const addr = item.address;
-      const areaCode = AREA_CODE_MAP[addr.area];
-      if (areaCode === undefined) {
-        throw new S7Error(S7ErrorCode.WRITE_FAILED, `Unsupported area: ${addr.area}`);
-      }
-      const len = addressByteLength(addr);
-
-      if (addr.dataType === 'BOOL') {
-        // Read-modify-write for booleans, so the other bits in those bytes are kept
-        const buf = await this.readRawArea(areaCode, addr.dbNumber, addr.offset, len);
-        writeAddressValue(buf, 0, addr, item.value);
-        await this.writeRawArea(areaCode, addr.dbNumber, addr.offset, len, buf);
-      } else if (addr.dataType === 'STRING' || addr.dataType === 'WSTRING') {
-        // Size the write from the string's header in the PLC, so nothing past the string is touched
-        const header = await this.readRawArea(areaCode, addr.dbNumber, addr.offset, addr.dataType === 'WSTRING' ? 4 : 2);
-        const where = `${addr.area === 'DB' ? `DB${addr.dbNumber}` : addr.area} offset ${addr.offset}`;
-        const { start, bytes } = stringWrite(addr.dataType, item.value, header, addr.stringLength, where);
-        await this.writeRawArea(areaCode, addr.dbNumber, addr.offset + start, bytes.length, bytes);
-      } else {
-        const buf = Buffer.alloc(len);
-        writeAddressValue(buf, 0, addr, item.value);
-        await this.writeRawArea(areaCode, addr.dbNumber, addr.offset, len, buf);
-      }
-    }
   }
 
   async readRawArea(area: number, dbNumber: number, start: number, length: number): Promise<Buffer> {
@@ -254,7 +223,7 @@ export class Snap7Backend implements IS7Backend {
     });
   }
 
-  private async writeRawArea(area: number, dbNumber: number, start: number, length: number, buffer: Buffer): Promise<void> {
+  protected async writeRawArea(area: number, dbNumber: number, start: number, length: number, buffer: Buffer): Promise<void> {
     // A STRING or BOOL write reads first, so the link can drop before we get here
     if (!this.client || !this.connected) {
       throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
@@ -277,134 +246,117 @@ export class Snap7Backend implements IS7Backend {
   }
 
   async listBlocks(): Promise<S7BlockList> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
-    const client = this.client;
-    return new Promise<S7BlockList>((resolve, reject) => {
-      client.ListBlocks((err: Error | undefined, list: S7BlockList) => {
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.BROWSE_FAILED), `ListBlocks failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve(list);
-        }
-      });
-    });
+    return this.call<S7BlockList>('ListBlocks', S7ErrorCode.BROWSE_FAILED, (c, cb) => c.ListBlocks(cb));
   }
 
   async listBlocksOfType(blockType: S7BlockType): Promise<number[]> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
     const typeCode = BLOCK_TYPE_MAP[blockType];
-
-    const client = this.client;
-    return new Promise<number[]>((resolve, reject) => {
-      client.ListBlocksOfType(typeCode, (err: Error | undefined, blocks: number[]) => {
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.BROWSE_FAILED), `ListBlocksOfType failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve(blocks);
-        }
-      });
-    });
+    return this.call<number[]>('ListBlocksOfType', S7ErrorCode.BROWSE_FAILED, (c, cb) => c.ListBlocksOfType(typeCode, cb));
   }
 
   async getBlockInfo(blockType: S7BlockType, blockNumber: number): Promise<S7BlockInfo> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
     const typeCode = BLOCK_TYPE_MAP[blockType];
-
-    const client = this.client;
-    return new Promise<S7BlockInfo>((resolve, reject) => {
-      client.GetAgBlockInfo(typeCode, blockNumber, (err: Error | undefined, info: any) => { // eslint-disable-line @typescript-eslint/no-explicit-any
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.BROWSE_FAILED), `GetBlockInfo failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve({
-            blockType,
-            blockNumber,
-            sizeData: info.MC7Size ?? info.SizeData ?? 0,
-            author: info.Author,
-            family: info.Family,
-            name: info.Header,
-            version: info.Version ? `${(info.Version >> 4) & 0xf}.${info.Version & 0xf}` : undefined,
-            date: info.CodeDate,
-          });
-        }
-      });
-    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const info = await this.call<any>('GetBlockInfo', S7ErrorCode.BROWSE_FAILED, (c, cb) => c.GetAgBlockInfo(typeCode, blockNumber, cb));
+    return {
+      blockType,
+      blockNumber,
+      sizeData: info.MC7Size ?? info.SizeData ?? 0,
+      author: info.Author,
+      family: info.Family,
+      name: info.Header,
+      version: info.Version ? `${(info.Version >> 4) & 0xf}.${info.Version & 0xf}` : undefined,
+      date: info.CodeDate,
+    };
   }
 
   async plcStart(): Promise<void> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
-    const client = this.client;
-    return new Promise<void>((resolve, reject) => {
-      client.PlcHotStart((err: Error | undefined) => {
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.CONTROL_FAILED), `PlcHotStart failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve();
-        }
-      });
-    });
+    await this.call('PlcHotStart', S7ErrorCode.CONTROL_FAILED, (c, cb) => c.PlcHotStart(cb));
   }
 
   async plcStop(): Promise<void> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
-    const client = this.client;
-    return new Promise<void>((resolve, reject) => {
-      client.PlcStop((err: Error | undefined) => {
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.CONTROL_FAILED), `PlcStop failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve();
-        }
-      });
-    });
+    await this.call('PlcStop', S7ErrorCode.CONTROL_FAILED, (c, cb) => c.PlcStop(cb));
   }
 
   async plcColdStart(): Promise<void> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-
-    const client = this.client;
-    return new Promise<void>((resolve, reject) => {
-      client.PlcColdStart((err: Error | undefined) => {
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.CONTROL_FAILED), `PlcColdStart failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve();
-        }
-      });
-    });
+    await this.call('PlcColdStart', S7ErrorCode.CONTROL_FAILED, (c, cb) => c.PlcColdStart(cb));
   }
 
   async readSZL(id: number, index: number): Promise<Buffer> {
-    if (!this.client || !this.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
+    return this.call<Buffer>('ReadSZL', S7ErrorCode.BROWSE_FAILED, (c, cb) => c.ReadSZL(id, index, cb));
+  }
 
-    const client = this.client;
-    return new Promise<Buffer>((resolve, reject) => {
-      client.ReadSZL(id, index, (err: Error | undefined, data: Buffer) => {
-        if (err) {
-          reject(new S7Error(this.codeFor(client, err, S7ErrorCode.BROWSE_FAILED), `ReadSZL failed: ${this.describeError(err, client)}`, err));
-        } else {
-          resolve(data);
-        }
-      });
+  async getOperatingMode(): Promise<OperatingMode> {
+    const status = await this.call<number>('PlcStatus', S7ErrorCode.READ_FAILED, (c, cb) => c.PlcStatus(cb));
+    return CPU_STATUS[status] ?? 'unknown';
+  }
+
+  /**
+   * Order code, firmware, module and serial number, protection and mode. S7-1200 and S7-1500 answer
+   * only some of these over PUT/GET; what they refuse is left out. Fails only when nothing could
+   * be read, or the link is lost.
+   */
+  async readCpuInfo(): Promise<CpuInfo> {
+    const info: CpuInfo = {};
+    const errors: unknown[] = [];
+    const attempt = async (read: () => Promise<void>): Promise<void> => {
+      try {
+        await read();
+      } catch (err) {
+        if (err instanceof S7Error && err.code === S7ErrorCode.DISCONNECTED) throw err;
+        errors.push(err);
+      }
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    type Any = any;
+    await attempt(async () => {
+      const oc = await this.call<Any>('GetOrderCode', S7ErrorCode.READ_FAILED, (c, cb) => c.GetOrderCode(cb));
+      info.orderCode = clean(oc?.Code);
+      if (oc && oc.V1 !== undefined) info.firmware = `V${oc.V1}.${oc.V2}.${oc.V3}`;
     });
+    await attempt(async () => {
+      const ci = await this.call<Any>('GetCpuInfo', S7ErrorCode.READ_FAILED, (c, cb) => c.GetCpuInfo(cb));
+      info.moduleTypeName = clean(ci?.ModuleTypeName);
+      info.moduleName = clean(ci?.ModuleName);
+      info.serialNumber = clean(ci?.SerialNumber);
+      info.plantName = clean(ci?.ASName);
+      info.copyright = clean(ci?.Copyright);
+    });
+    await attempt(async () => {
+      info.protection = await this.call<Record<string, number>>('GetProtection', S7ErrorCode.READ_FAILED, (c, cb) => c.GetProtection(cb));
+    });
+    await attempt(async () => {
+      info.mode = await this.getOperatingMode();
+    });
+    if (errors.length === 4) throw errors[0];
+    // Drop what the CPU didn't fill in
+    for (const key of Object.keys(info)) {
+      if (info[key] === undefined) delete info[key];
+    }
+    return info;
+  }
+
+  /** node-snap7 reads the clock as the server's local time, like a DT address. */
+  async readClock(): Promise<Date> {
+    return this.call<Date>('GetPlcDateTime', S7ErrorCode.READ_FAILED, (c, cb) => c.GetPlcDateTime(cb));
+  }
+
+  /** node-snap7 sets the clock to `time` in the server's local time. */
+  async writeClock(time: Date): Promise<void> {
+    await this.call('SetPlcDateTime', S7ErrorCode.WRITE_FAILED, (c, cb) => c.SetPlcDateTime(time, cb));
+  }
+
+  async readDiagBuffer(): Promise<DiagnosticEntry[]> {
+    const szl = await this.call<Buffer>('Reading the diagnostic buffer', S7ErrorCode.READ_FAILED, (c, cb) => c.ReadSZL(SZL_DIAG_BUFFER, 0, cb));
+    return parseDiagBuffer(szl);
+  }
+
+  async uploadBlock(blockType: S7BlockType, blockNumber: number): Promise<Buffer> {
+    const typeCode = BLOCK_TYPE_MAP[blockType];
+    return this.call<Buffer>(
+      `Uploading ${blockType}${blockNumber}`,
+      S7ErrorCode.READ_FAILED,
+      (c, cb) => c.FullUpload(typeCode, blockNumber, UPLOAD_BUFFER_SIZE, cb),
+    );
   }
 }

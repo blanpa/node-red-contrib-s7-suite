@@ -1,8 +1,9 @@
 import { Int64Mode } from './s7-address';
 
-export type PlcType ='S7-200' | 'S7-300' | 'S7-400' | 'S7-1200' | 'S7-1500' | 'LOGO';
+export type PlcType =
+  'S7-200' | 'S7-200 SMART' | 'S7-300' | 'S7-400' | 'S7-1200' | 'S7-1500' | 'LOGO' | 'SINUMERIK' | 'S5';
 
-export type BackendType = 'nodes7' | 'snap7' | 'sim';
+export type BackendType = 'nodes7' | 'snap7' | 'sim' | 'sinumerik' | 'fetchwrite' | 'webapi';
 
 export type ConnectionState =
   | 'disconnected'
@@ -42,6 +43,15 @@ export interface S7ConnectionConfig {
    * connect() is called again. Defaults to true.
    */
   autoReconnect?: boolean;
+  /** FETCH/WRITE: the port of the CP's WRITE connection (port is its FETCH connection). Unset, writes are refused. */
+  writePort?: number;
+  /** Web API: the user to log in as. "Anonymous" ("Everybody" before FW V3.1) for the anonymous user. */
+  user?: string;
+  /**
+   * Web API: the SHA-256 fingerprint of the certificate to trust, for a PLC with its own
+   * (self-signed) certificate. Unset, the certificate must be signed by a CA the server trusts.
+   */
+  tlsFingerprint?: string;
 }
 
 /** The connection's state and its most recent error, for msg.action "status". */
@@ -57,9 +67,14 @@ export interface ConnectionStatus {
 
 export const PLC_DEFAULT_SLOTS: Record<PlcType, number> = {
   'S7-200': 1,
+  'S7-200 SMART': 1,
   'S7-300': 2,
   'S7-400': 3,
   'S7-1200': 1,
   'S7-1500': 1,
   'LOGO': 1,
+  // The NCK of an 840D sl; its PLC part is slot 2, an 840D powerline's NCK slot 3
+  'SINUMERIK': 4,
+  // No rack or slot over FETCH/WRITE
+  'S5': 0,
 };

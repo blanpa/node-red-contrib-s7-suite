@@ -1,6 +1,6 @@
 import { NodeAPI, Node, NodeDef, NodeMessage } from 'node-red';
 import { S7ConfigNode } from '../s7-config/s7-config-types';
-import { parseAddress, toNodes7Address } from '../../core/address-parser';
+import { parseAddress, rawAreaOnly, toNodes7Address } from '../../core/address-parser';
 import { S7WriteItem, S7StructField, AREA_CODE_MAP } from '../../types/s7-address';
 import { writeValue, byteLength } from '../../core/data-converter';
 import { createStatusUpdater } from '../shared/status-helper';
@@ -148,7 +148,7 @@ export = function (RED: NodeAPI): void {
           const validTypes: Set<string> = new Set([
             'BOOL', 'BYTE', 'WORD', 'DWORD', 'INT', 'DINT', 'REAL', 'LREAL', 'CHAR', 'STRING',
             'USINT', 'UINT', 'UDINT', 'LINT', 'ULINT',
-            'DATE', 'TIME', 'TIME_OF_DAY', 'DATE_AND_TIME', 'DT', 'DTZ', 'DTL', 'DTLZ', 'S5TIME',
+            'DATE', 'TIME', 'TIME_OF_DAY', 'DATE_AND_TIME', 'DT', 'DTZ', 'DTL', 'DTLZ', 'S5TIME', 'KG',
             'WSTRING',
           ]);
           for (const field of schema) {
@@ -169,7 +169,7 @@ export = function (RED: NodeAPI): void {
           const baseParsed = parseAddress(addressStr.trim());
           const areaCode = AREA_CODE_MAP[baseParsed.area];
           if (areaCode === undefined) {
-            done(new Error(`Unsupported area: ${baseParsed.area}`));
+            done(new Error(rawAreaOnly(baseParsed.area, mode)));
             return;
           }
 
@@ -238,11 +238,13 @@ export = function (RED: NodeAPI): void {
         // An address with a length (DB1,INT20.3) takes an array, or a Buffer for bytes; the backend
         // checks the length
         const isMany = Array.isArray(msg.payload) || Buffer.isBuffer(msg.payload);
-        if (isMany && parsed.arrayLength === undefined) {
+        // A tag name (Web API) takes whatever its type does, an array or a structure too: the PLC checks it
+        const byName = parsed.area === 'SYM';
+        if (!byName && isMany && parsed.arrayLength === undefined) {
           done(new Error(`An array or Buffer needs an address with a length, e.g. DB1,BYTE0.4 (got ${addressStr})`));
           return;
         }
-        if (!isMany && pType !== 'number' && pType !== 'boolean' && pType !== 'string' && pType !== 'bigint') {
+        if (!byName && !isMany && pType !== 'number' && pType !== 'boolean' && pType !== 'string' && pType !== 'bigint') {
           done(new Error(`msg.payload must be a number, boolean, string, or bigint for single write mode (got ${pType})`));
           return;
         }
