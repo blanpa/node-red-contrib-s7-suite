@@ -14,9 +14,11 @@ s7-suite is a TypeScript-based Node-RED package for communicating with Siemens S
 - `nodes7` — pure JavaScript, no native compilation required
 - `node-snap7` — native Snap7 library, enables advanced features like block listing, SZL reads, and CPU control
 - `sim` — built-in simulator generating dynamic values (sine waves, counters, sawtooth signals) for development without a physical PLC
-- `sinumerik` — SINUMERIK 840D sl / 840D powerline / 828D: NC variables (axis positions, part counters, program, overrides) over our own S7comm client, pure JavaScript
+- `s7comm` — our own S7comm client, pure JavaScript, with **S7 routing**: reaches a CPU on MPI or PROFIBUS (or in another Ethernet subnet) through the CPU or CP in front of it, without a gateway box
+- `sinumerik` — SINUMERIK 840D sl / 840D powerline / 828D: NC variables (axis positions, part counters, program, overrides) over the same S7comm client
 - `fetchwrite` — FETCH/WRITE, the S5 protocol: SIMATIC S5 with CP 1430 TCP, S5 Ethernet gateways, and S7 CPs (CP 343-1, CP 443-1, CP 1543-1)
-- `webapi` — the S7-1500 / S7-1200 Web API (JSON-RPC over HTTPS): tags by name, optimized blocks included
+- `webapi` — the S7-1500 / S7-1200 G2 Web API (JSON-RPC over HTTPS): tags by name, optimized blocks included
+- `server` — **Node-RED as a PLC**: an S7comm server that other PLCs (PUT/GET), HMIs and SCADA systems read and write, while the flow works on the same memory with the usual nodes
 
 **Flexible address formats** — Write addresses in the style you prefer: nodes7-style (`DB1,REAL0`), IEC-style (`DB1.DBD0`), or area-style (`MW4`, `I0.1`, `QD8`). The address parser handles conversion transparently. See [Addresses and data types](#addresses-and-data-types).
 
@@ -45,20 +47,23 @@ s7-suite is a TypeScript-based Node-RED package for communicating with Siemens S
 
 S7-200, S7-200 SMART, S7-300, S7-400, S7-1200, S7-1500, LOGO!, ET 200SP CPUs and S7-compatible CPUs over S7comm (PUT/GET).
 SINUMERIK 840D sl, 840D powerline and 828D: the NCK with the `sinumerik` backend, the PLC part with nodes7 or snap7 (slot 2).
-SIMATIC S5 and S7 CPs over FETCH/WRITE. S7-1500 and S7-1200 with optimized blocks over the Web API.
+SIMATIC S5 and S7 CPs over FETCH/WRITE. S7-1500 and S7-1200 G2 with optimized blocks over the Web API.
+CPUs without Ethernet of their own (MPI, PROFIBUS) through S7 routing with the `s7comm` backend.
 
 | What | Backend | Connect with |
 |------|---------|--------------|
 | S7-300 / 400, ET 200 CPUs | nodes7, snap7 | rack 0, slot 2 (S7-400: slot 3 or as configured) |
 | S7-1200 / 1500, absolute addresses | nodes7, snap7 | rack 0, slot 1; PUT/GET enabled, DBs without optimized access |
-| S7-1200 / 1500, tags by name | webapi | port 443, a user (or Anonymous) and the certificate's fingerprint |
+| S7-1500 / S7-1200 G2, tags by name | webapi | port 443, a user (or Anonymous) and the certificate's fingerprint |
 | S7-200 SMART | nodes7, snap7 | rack 0, slot 1 |
 | S7-200, LOGO! | nodes7, snap7 | TSAPs (LOGO!: local `0x0100`, remote `0x0200`) |
+| S7-300 / 400 on MPI or PROFIBUS, behind a CPU or CP with Ethernet | s7comm | the gateway's IP, rack and slot, plus the routing subnet ID, target address, rack and slot |
 | SINUMERIK 840D sl NCK | sinumerik | rack 0, slot 4 (X120 at 192.168.214.1, or X130 with TCP 102 opened) |
 | SINUMERIK 840D powerline NCK | sinumerik | slot 3, through an Ethernet/MPI gateway |
 | SINUMERIK 828D NCK | sinumerik | TSAPs local `0x0400`, remote `0x0D04` |
 | S5 with CP 1430 TCP, S5 gateways | fetchwrite | the FETCH and WRITE ports |
 | S7 CP with FETCH/WRITE | fetchwrite | the FETCH and WRITE ports, "S7 addressing mode" unticked |
+| PLCs, HMIs, SCADA that connect to Node-RED | server | the address and port to listen on (102), the memory to offer |
 
 ### Backends
 
@@ -67,11 +72,41 @@ SIMATIC S5 and S7 CPs over FETCH/WRITE. S7-1500 and S7-1200 with optimized block
 | nodes7 | `nodes7` | Pure JavaScript, no native compilation needed |
 | snap7 | `node-snap7` | Native library via Snap7, optional |
 | sim | built-in | Simulation backend for development and testing |
+| s7comm | built-in | S7comm in pure JavaScript, with S7 routing |
 | sinumerik | built-in | SINUMERIK NC variables and PLC memory over S7comm, pure JavaScript |
 | fetchwrite | built-in | FETCH/WRITE (S5 protocol), pure JavaScript |
-| webapi | built-in | S7-1500 / S7-1200 Web API, pure JavaScript |
+| webapi | built-in | S7-1500 / S7-1200 G2 Web API, pure JavaScript |
+| server | built-in | Node-RED as an S7comm server (a PLC others connect to) |
 
 **What none of them does:** S7comm-Plus, the protocol TIA Portal speaks to an S7-1200/1500. Optimized blocks are reached through the Web API (or OPC UA, with another package) instead. S5 over AS511 (the programming port) or H1 needs a gateway to Ethernet that offers FETCH/WRITE or S7comm.
+
+#### S7 routing
+
+An S7-300 or S7-400 that only has MPI or PROFIBUS can be reached through a CPU or CP that also has Ethernet, as STEP 7 does for "PG routing". With the `s7comm` backend (or `sinumerik`, for an NCK behind the PLC):
+
+- **Host**, **Rack**, **Slot**: the CPU or CP Node-RED connects to, the gateway
+- **Routing subnet**: the S7 subnet ID of the target's network, as STEP 7 / TIA Portal shows it in the network's properties (`0152-0013`)
+- **Routing target**: the target's MPI or PROFIBUS address, or its IP address in another Ethernet subnet
+- **Target rack / slot**: where the target CPU sits (an S7-300: 0 / 2)
+
+The gateway needs both networks in its hardware configuration, downloaded, so it knows the way; the TSAPs stay empty. Leave **Routing subnet** empty and `s7comm` connects directly, like nodes7 and snap7. It reads and writes DB, M, I, Q, C and T; it does not list blocks or read SZL lists.
+
+#### S7 server
+
+With the `server` backend Node-RED is the PLC. It listens on **Port** (102, where PLCs and HMIs connect) at the address **Listen on** (`0.0.0.0` for every address of the machine), and offers the memory set in **Memory**:
+
+```
+DB1:1024 DB10:256 M:4096 C:64
+```
+
+Data blocks as `DB<number>:<bytes>`; `M`, `I`, `Q` in bytes and `C`, `T` as how many, each 1024 bytes or 256 when left out. The read, write and trigger nodes on this config node read and write that memory with the usual addresses, and a trigger looks again as soon as a client has written, so it sees each change at once instead of at its next interval. The memory starts at zero and is lost on deploy.
+
+- **A PLC as client:** in TIA Portal, an S7 connection to an "unspecified" partner at Node-RED's IP address, then `PUT` and `GET` (on an S7-1200/1500 allow PUT/GET); in STEP 7, an S7 connection in NetPro. Any rack, slot or TSAP is accepted.
+- **Port 102 on Linux** needs root rights: `sudo setcap cap_net_bind_service=+ep $(which node)`, or listen on 1102 and forward 102 to it (`docker run -p 102:1102 ...` or an iptables redirect).
+- **Security:** S7comm has no login; whoever reaches the port reads and writes. **Allowed clients** takes the IP addresses that may connect, **Read only** lets them only read (the flow still writes).
+- `msg.action` `"status"` lists the connected clients in `payload.clients`.
+- Answers as an S7-300/400 does: checked against WinCC's and libnodave's traffic with real PLCs, including WinCC's DBREAD items for an S7-400, and tested with snap7, nodes7, libnodave, S7NetPlus, Apache PLC4X, gos7 and pyS7 as clients. Clients that identify the CPU by SZL (PLC4X without a controller type) go on without it.
+- Not offered: SZL lists, the clock, block functions, start/stop, BSEND/USEND. A client asking for them gets "not available".
 
 #### SINUMERIK
 
@@ -85,7 +120,8 @@ The NCK is a separate S7comm partner next to the PLC. NC variables can be writte
 | `/Channel/State/actTNumber` | WORD | active tool |
 | `/Channel/State/actProgNetTime` | LREAL | program run time (s) |
 | `/Channel/Spindle/actSpeed` · `speedOvr` · `turnState` | LREAL / WORD | spindle |
-| `/Channel/ProgramPointer/progName` | STRING | program running |
+| `/Channel/ProgramInfo/progName` | STRING | program running |
+| `/Channel/ProgramPointer/progName` | STRING | program at the program pointer (automatic mode) |
 | `/Channel/ProgramInfo/workPandProgName` · `selectedWorkPProg` | STRING | selected program |
 | `/Channel/ProgramInfo/msg` | STRING | program message |
 | `/Channel/Configuration/numMachAxes` | WORD | number of axes |
@@ -109,7 +145,7 @@ The CP gets two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own po
 
 #### Web API
 
-The S7-1500 (FW V2.8 and later) and S7-1200 Web API reads and writes tags by name, with optimized block access. In TIA Portal: enable the web server, add a user with the rights it needs (or allow the anonymous user), and tick **Accessible from HMI/OPC UA/Web API** on each tag. Tags are written as in TIA Portal:
+The S7-1500 (FW V2.8 and later) and S7-1200 G2 (CPU 1216/1217 from FW V4.0, 1212/1214 from V4.1) Web API reads and writes tags by name, with optimized block access. In TIA Portal: enable the web server, add a user with the rights it needs (or allow the anonymous user), tick **Accessible from HMI/OPC UA/Web API** on each tag and, for a data block, **Data block accessible from Web server** in its properties. Tags are written as in TIA Portal:
 
 ```
 "MyDB".motor.speed
@@ -120,7 +156,7 @@ The S7-1500 (FW V2.8 and later) and S7-1200 Web API reads and writes tags by nam
 
 The PLC's certificate is usually its own. Leave **Certificate** empty and deploy: the connection error names its SHA-256 fingerprint, which you check and paste into the field. From then on that certificate, and only that one, is trusted, and it is checked before the password is sent. The PLC ends a session after about two idle minutes; the backend pings while idle and logs in again when needed.
 
-Values come as the Web API gives them: 64-bit integers as decimal strings, structured types as objects. A request takes longer than over S7comm: poll fewer tags, less often. `s7-browse` lists the tags by name with their values.
+Values come as the Web API gives them: 64-bit integers as decimal strings (write them as strings or BigInt), DATE_AND_TIME and S5TIME as objects; DTL and structures are read member by member. A request takes longer than over S7comm: poll fewer tags, less often. `s7-browse` lists the tags by name with their values.
 
 ### Addresses and data types
 

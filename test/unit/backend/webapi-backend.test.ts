@@ -116,11 +116,29 @@ describe('WebApiBackend', () => {
         .rejects.toThrow('Writing failed: "Data".locked: address is read-only (205)');
     });
 
-    it('logs in again once the PLC has ended the session', async () => {
+    it('logs out and in again once the PLC has ended the session', async () => {
       plc.expireSessions();
-      const [result] = await backend.read([tag('"Data".speed')]);
-      expect(result.value).toBe(12.5);
-      expect(plc.calls.filter((c) => c.method === 'Api.Login')).toHaveLength(2);
+      // The session ends after 120 s without a call
+      const later = Date.now() + 121_000;
+      jest.spyOn(Date, 'now').mockReturnValue(later);
+      try {
+        const [result] = await backend.read([tag('"Data".speed')]);
+        expect(result.value).toBe(12.5);
+      } finally {
+        jest.restoreAllMocks();
+      }
+      expect(plc.calls.map((c) => c.method)).toEqual(['Api.Login', 'PlcProgram.Read', 'Api.Logout', 'Api.Login', 'PlcProgram.Read']);
+    });
+
+    it('takes permission denied soon after the session worked as a missing right, without logging in again', async () => {
+      // The user may log in but not read tags: as the PLC answers then, with a valid session
+      plc.handlers['PlcProgram.Read'] = () => ({ error: { code: 2, message: 'Permission denied' } });
+      for (let poll = 0; poll < 3; poll++) {
+        const [result] = await backend.read([tag('"Data".speed')]);
+        expect(result.error).toBe('"Data".speed: permission denied (2)');
+      }
+      expect(plc.calls.filter((c) => c.method === 'Api.Login')).toHaveLength(1);
+      expect(plc.tokens.size).toBe(1);
     });
 
     it('pings with the session, and notices a PLC that is gone', async () => {
@@ -135,7 +153,7 @@ describe('WebApiBackend', () => {
     beforeEach(() => backend.connect(config));
 
     it('reads and changes the operating mode', async () => {
-      plc.handlers['Plc.ReadOperatingMode'] = () => 'RUN';
+      plc.handlers['Plc.ReadOperatingMode'] = () => 'run';
       plc.handlers['Plc.RequestChangeOperatingMode'] = () => true;
       expect(await backend.getOperatingMode()).toBe('run');
       await backend.plcStop();
@@ -158,6 +176,7 @@ describe('WebApiBackend', () => {
           timestamp: '2026-12-20T09:00:00Z', status: 'incoming', event: { textlist_id: 1, text_id: 2 },
           short_text: 'Operating mode changed', long_text: 'RUN to STOP', help_text: '',
         }],
+        count_current: 1, count_max: 3200, language: 'en-US',
       });
       expect(await backend.readDiagBuffer()).toEqual([{
         time: new Date('2026-12-20T09:00:00Z'), text: 'Operating mode changed', longText: 'RUN to STOP',
@@ -165,30 +184,62 @@ describe('WebApiBackend', () => {
       }]);
     });
 
+    it('reads every entry of the diagnostic buffer, not the 50 the CPU sends by default', async () => {
+      const entry = (i: number) => ({ timestamp: '2026-12-20T09:00:00Z', status: 'incoming', short_text: `entry ${i}` });
+      plc.handlers['DiagnosticBuffer.Browse'] = ({ count }) => {
+        const n = Math.min(typeof count === 'number' ? count : 50, 120);
+        return { entries: Array.from({ length: n }, (_, i) => entry(i)), count_current: 120, language: 'en-US' };
+      };
+      expect(await backend.readDiagBuffer()).toHaveLength(120);
+      expect(plc.calls.filter((c) => c.method === 'DiagnosticBuffer.Browse').map((c) => c.params))
+        .toEqual([{ language: 'en-US' }, { language: 'en-US', count: 120 }]);
+    });
+
+    it('asks in the project\'s language when it has no English texts', async () => {
+      plc.handlers['Project.ReadLanguages'] = () => ({ languages: [{ language: 'de-DE', active: true }, { language: 'fr-FR', active: false }] });
+      plc.handlers['DiagnosticBuffer.Browse'] = ({ language }) => (language === 'de-DE'
+        ? { entries: [{ status: 'incoming', short_text: 'Betriebszustandswechsel' }], count_current: 1, language: 'de-DE' }
+        : { entries: [{ status: 'incoming', short_text: '#253, 17' }], count_current: 1, language: 'invalid' });
+      expect((await backend.readDiagBuffer()).map((e) => e.text)).toEqual(['Betriebszustandswechsel']);
+      // and keeps that language
+      await backend.readDiagBuffer();
+      expect(plc.calls.filter((c) => c.method === 'Project.ReadLanguages')).toHaveLength(1);
+    });
+
     it('explains a function the firmware or the user lacks', async () => {
-      await expect(backend.readClock()).rejects.toThrow('Plc.ReadSystemTime failed: Method not found (-32601)');
+      await expect(backend.readClock()).rejects.toThrow('Plc.ReadSystemTime failed: method not found (-32601)');
     });
 
     it('browses tags, naming each as it is read', async () => {
       plc.handlers['PlcProgram.Browse'] = ({ var: name }) => {
-        if (name === undefined) return [{ name: 'Data', datatype: 'DB', has_children: true }, { name: 'Start', datatype: 'Bool' }];
-        if (name === '"Data"') {
+        // As the PLC names the types
+        if (name === undefined) {
           return [
-            { name: 'speed', datatype: 'Real' },
-            { name: 'big value', datatype: 'LInt', read_only: true },
-            { name: 'list', datatype: 'Int', has_children: true, array_dimensions: [{ start_index: 0, count: 10 }] },
+            { name: 'Data', datatype: 'datablock', has_children: true },
+            { name: 'Axis', datatype: 'datablock', has_children: true },
+            { name: 'Start', datatype: 'bool' },
           ];
         }
-        return { error: { code: 202, message: 'Not a structure' } };
+        if (name === '"Data"') {
+          return [
+            { name: 'speed', datatype: 'real' },
+            { name: 'big value', datatype: 'lint', read_only: true },
+            { name: 'list', datatype: 'int', has_children: true, array_dimensions: [{ start_index: 0, count: 10 }] },
+          ];
+        }
+        // A technology object the CPU won't browse
+        return { error: { code: 204, message: 'Unsupported address' } };
       };
-      expect((await backend.browseTags()).map((t) => t.name)).toEqual(['"Data"', '"Start"']);
+      expect((await backend.browseTags()).map((t) => t.name)).toEqual(['"Data"', '"Axis"', '"Start"']);
       expect(await backend.browseTags(undefined, true)).toEqual([
-        { name: '"Data"', dataType: 'DB', hasChildren: true, readOnly: false },
-        { name: '"Data".speed', dataType: 'Real', hasChildren: false, readOnly: false },
-        { name: '"Data"."big value"', dataType: 'LInt', hasChildren: false, readOnly: true },
-        { name: '"Data".list', dataType: 'Int', hasChildren: true, readOnly: false, array: [{ start: 0, count: 10 }] },
-        { name: '"Start"', dataType: 'Bool', hasChildren: false, readOnly: false },
+        { name: '"Data"', dataType: 'datablock', hasChildren: true, readOnly: false },
+        { name: '"Data".speed', dataType: 'real', hasChildren: false, readOnly: false },
+        { name: '"Data"."big value"', dataType: 'lint', hasChildren: false, readOnly: true },
+        { name: '"Data".list', dataType: 'int', hasChildren: true, readOnly: false, array: [{ start: 0, count: 10 }] },
+        { name: '"Axis"', dataType: 'datablock', hasChildren: true, readOnly: false },
+        { name: '"Start"', dataType: 'bool', hasChildren: false, readOnly: false },
       ]);
+      await expect(backend.browseTags('"Axis"')).rejects.toThrow('PlcProgram.Browse failed: unsupported address (204)');
     });
   });
 });

@@ -53,4 +53,6 @@ export interface IS7Backend {
   uploadBlock?(blockType: S7BlockType, blockNumber: number): Promise<Buffer>;
   /** Lists PLC tags by name: those under `parent` (the top level without), with `deep` all below it. */
   browseTags?(parent?: string, deep?: boolean): Promise<TagInfo[]>;
+  /** server: calls `listener` after a connected PLC or HMI has written; returns the function that stops it. */
+  onRemoteWrite?(listener: () => void): () => void;
 }

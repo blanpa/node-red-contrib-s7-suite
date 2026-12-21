@@ -1,10 +1,11 @@
 import { TcpLink } from './tcp-link';
 import { S7Error, S7ErrorCode, describeRawRequest } from '../utils/error-codes';
+import { S7Routing } from '../types/s7-connection';
 
 /**
- * A small S7comm client (ISO-on-TCP, RFC 1006) for what nodes7 and snap7 can't send: SINUMERIK
- * NCK variables, whose request items use their own address syntax. It also reads and writes the
- * ordinary memory areas, so one connection serves both the NCK and the PLC.
+ * A small S7comm client (ISO-on-TCP, RFC 1006) for what nodes7 and snap7 can't send: S7 routing
+ * to a CPU in another subnet, and SINUMERIK NCK variables, whose request items use their own
+ * address syntax. It also reads and writes the ordinary memory areas.
  *
  * Layers: TPKT (RFC 1006) > COTP (ISO 8073 class 0) > S7comm. One request at a time; the
  * connection manager queues them.
@@ -37,12 +38,16 @@ const TS_INTEGER = 0x05;
 export interface S7commOptions {
   host: string;
   port: number;
+  /** With routing: the high byte is the connection type, the low byte the rack and slot of the CPU we connect to */
   localTSAP: number;
+  /** Not sent with routing: the routing parameters take its place */
   remoteTSAP: number;
   connectTimeout: number;
   requestTimeout: number;
   /** The PDU size to ask for; the PLC may agree to less. */
   pduSize?: number;
+  /** Reach a CPU in another S7 subnet through the CPU or CP at `host` */
+  routing?: S7Routing;
 }
 
 /** One answered read item */
@@ -97,7 +102,7 @@ export class S7commClient {
     this.requestTimeout = options.requestTimeout;
     await this.link.connect(options.host, options.port, options.connectTimeout);
     try {
-      await this.cotpConnect(options.localTSAP, options.remoteTSAP, options.connectTimeout);
+      await this.cotpConnect(options, options.connectTimeout);
       await this.setupCommunication(options.pduSize ?? 960, options.connectTimeout);
     } catch (err) {
       this.link.close();
@@ -203,23 +208,18 @@ export class S7commClient {
     }
   }
 
-  private async cotpConnect(localTSAP: number, remoteTSAP: number, timeoutMs: number): Promise<void> {
-    const cr = Buffer.from([
-      0x11, // length of the rest of the COTP header
-      0xe0, // CR: connect request
-      0x00, 0x00, // destination reference
-      0x00, 0x01, // source reference
-      0x00, // class 0
-      0xc0, 0x01, 0x0a, // TPDU size 1024
-      0xc1, 0x02, (localTSAP >> 8) & 0xff, localTSAP & 0xff,
-      0xc2, 0x02, (remoteTSAP >> 8) & 0xff, remoteTSAP & 0xff,
-    ]);
-    const answer = await this.link.request(tpkt(cr), tpktLength, timeoutMs);
+  private async cotpConnect(options: S7commOptions, timeoutMs: number): Promise<void> {
+    const { localTSAP, remoteTSAP, routing } = options;
+    const answer = await this.link.request(tpkt(connectRequest(localTSAP, remoteTSAP, routing)), tpktLength, timeoutMs);
     // TPKT, then the COTP header's length and its type: 0xD0 is CC, connect confirm
     if (answer.length < 6 || (answer[5] & 0xf0) !== 0xd0) {
       throw new S7Error(
         S7ErrorCode.CONNECTION_FAILED,
-        `The PLC refused the connection (check rack/slot or the TSAPs: local 0x${hex4(localTSAP)}, remote 0x${hex4(remoteTSAP)})`,
+        routing
+          ? `The PLC refused the routed connection (check the subnet ID ${formatSubnetId(routing.subnetId)}, `
+            + `the target address ${routing.address.join('.')} and its rack ${routing.rack} / slot ${routing.slot}, `
+            + 'and that the gateway\'s hardware configuration with both networks is downloaded)'
+          : `The PLC refused the connection (check rack/slot or the TSAPs: local 0x${hex4(localTSAP)}, remote 0x${hex4(remoteTSAP)})`,
       );
     }
   }
@@ -271,6 +271,56 @@ export class S7commClient {
   private malformed(what: string): S7Error {
     return new S7Error(S7ErrorCode.READ_FAILED, `Malformed answer from the PLC: ${what}`);
   }
+}
+
+/**
+ * The COTP connect request (CR). Without routing the TSAPs are two bytes each. With routing both
+ * are 28-byte blocks, as libnodave sends them: the source names the connection type and the rack
+ * and slot of the CPU we connect to; the destination adds the target's subnet ID and address.
+ */
+export function connectRequest(localTSAP: number, remoteTSAP: number, routing?: S7Routing): Buffer {
+  const header = [
+    0xe0, // CR: connect request
+    0x00, 0x00, // destination reference
+    0x00, 0x01, // source reference
+    0x00, // class 0
+  ];
+  if (!routing) {
+    return Buffer.from([
+      0x11, // length of the rest of the COTP header
+      ...header,
+      0xc0, 0x01, 0x0a, // TPDU size 1024
+      0xc1, 0x02, (localTSAP >> 8) & 0xff, localTSAP & 0xff,
+      0xc2, 0x02, (remoteTSAP >> 8) & 0xff, remoteTSAP & 0xff,
+    ]);
+  }
+  const source = Buffer.alloc(28);
+  source[0] = 0x01; // one block
+  source[3] = 0x02; // no subnet ID, no address, 2 bytes of connection type and rack/slot
+  source[26] = (localTSAP >> 8) & 0xff;
+  source[27] = localTSAP & 0xff;
+  const destination = Buffer.alloc(28);
+  destination[0] = 0x01;
+  destination[1] = 0x06; // subnet ID: 6 bytes
+  destination[2] = routing.address.length;
+  destination[3] = 0x02;
+  destination.writeUInt16BE(routing.subnetId[0], 4);
+  destination.writeUInt16BE(0, 6); // reserved
+  destination.writeUInt16BE(routing.subnetId[1], 8);
+  Buffer.from(routing.address).copy(destination, 10); // room for 16 bytes
+  destination[26] = 0x01; // PG connection
+  destination[27] = ((routing.rack & 0x07) << 5) | (routing.slot & 0x1f);
+  const params = Buffer.concat([
+    Buffer.from([0xc1, source.length]), source,
+    Buffer.from([0xc2, destination.length]), destination,
+    Buffer.from([0xc0, 0x01, 0x0a]), // TPDU size 1024
+  ]);
+  return Buffer.concat([Buffer.from([header.length + params.length, ...header]), params]);
+}
+
+/** "0152-0013", as STEP 7 shows an S7 subnet ID */
+export function formatSubnetId(id: [number, number]): string {
+  return `${hex4(id[0])}-${hex4(id[1])}`.toUpperCase();
 }
 
 function tpkt(payload: Buffer): Buffer {

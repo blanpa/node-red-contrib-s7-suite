@@ -3,6 +3,7 @@ import { parseAddress } from '../../../src/core/address-parser';
 import { S7ConnectionConfig } from '../../../src/types/s7-connection';
 import { S7ErrorCode } from '../../../src/utils/error-codes';
 import { FakeS7Server } from '../../helpers/fake-s7-server';
+import { until } from '../../helpers/until';
 
 /** An NCK for the fake server: NC variables by "area/unit/module/column/line" */
 function nck(server: FakeS7Server, values: Record<string, Buffer>, written: Array<{ key: string; data: Buffer }> = []): void {
@@ -112,8 +113,7 @@ describe('SinumerikBackend', () => {
     await backend.connect(config);
     await backend.ping();
     server.dropClients();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(backend.isConnected()).toBe(false);
+    await until(() => !backend.isConnected());
     await expect(backend.ping()).rejects.toMatchObject({ code: S7ErrorCode.DISCONNECTED });
   });
 

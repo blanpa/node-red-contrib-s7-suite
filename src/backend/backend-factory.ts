@@ -2,7 +2,9 @@ import { BackendType } from '../types/s7-connection';
 import { IS7Backend } from './s7-backend.interface';
 import { NodeS7Backend } from './nodes7-backend';
 import { SimBackend } from './sim-backend';
+import { S7commBackend } from './s7comm-backend';
 import { SinumerikBackend } from './sinumerik-backend';
+import { S7ServerBackend } from './server-backend';
 import { FetchWriteBackend } from './fetchwrite-backend';
 import { WebApiBackend } from './webapi-backend';
 import { S7Error, S7ErrorCode } from '../utils/error-codes';
@@ -13,8 +15,12 @@ export function createBackend(type: BackendType): IS7Backend {
       return new SimBackend();
     case 'nodes7':
       return new NodeS7Backend();
+    case 's7comm':
+      return new S7commBackend();
     case 'sinumerik':
       return new SinumerikBackend();
+    case 'server':
+      return new S7ServerBackend();
     case 'fetchwrite':
       return new FetchWriteBackend();
     case 'webapi':

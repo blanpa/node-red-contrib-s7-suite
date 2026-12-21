@@ -21,7 +21,7 @@ describe('s7-browse node', () => {
     },
   };
 
-  function createServerNode(backendType: 'nodes7' | 'snap7' = 'nodes7') {
+  function createServerNode(backendType: 'nodes7' | 'snap7' | 'server' = 'nodes7') {
     mockBackend = new MockBackend();
     connManager = new ConnectionManager(mockBackend, {
       host: '192.168.1.100', port: 102, rack: 0, slot: 1,
@@ -397,6 +397,29 @@ describe('s7-browse node', () => {
       expect(node.status).toHaveBeenCalledWith({
         fill: 'grey', shape: 'ring', text: 'disconnected',
       });
+    });
+  });
+
+  describe('with the S7 server backend', () => {
+    beforeEach(async () => {
+      mockRED.nodes.getNode.mockReturnValue(createServerNode('server'));
+      await connManager.connect();
+    });
+
+    afterEach(async () => {
+      await connManager.disconnect();
+    });
+
+    it('lists the data blocks it has instead of probing for them', async () => {
+      mockBackend.blockNumbers = { DB: [3] };
+      mockBackend.blockInfos.set('DB:3', { blockType: 'DB', blockNumber: 3, sizeData: 8 });
+      const node = createNodeContext();
+      constructorFn.call(node, { id: 'browse1', type: 's7-browse', server: 'config1', scopeDB: true, maxDbNumber: 999 });
+      const send = jest.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (node as any).listeners('input')[0]({ _msgid: '1', payload: null }, send, jest.fn());
+      expect(send.mock.calls[0][0].payload.blocks).toEqual([{ blockType: 'DB', blockNumber: 3, sizeData: 8 }]);
+      expect(mockBackend.rawReadCalls.filter((c) => c.dbNumber !== 3)).toEqual([]);
     });
   });
 

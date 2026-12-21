@@ -337,6 +337,41 @@ describe('s7-trigger node', () => {
       });
     });
 
+    it('reads at once when a client writes to the server backend, not only at the next interval', async () => {
+      jest.useRealTimers();
+      let heard: (() => void) | null = null;
+      const stop = jest.fn();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (mockBackend as any).onRemoteWrite = (listener: () => void) => {
+        heard = listener;
+        return stop;
+      };
+      mockBackend.readValues = { item_0: 1 };
+      const node = createNodeContext();
+      constructorFn.call(node, {
+        id: 'trigger1', type: 's7-trigger', server: 'config1', address: 'DB1,INT0', interval: 60000, edgeMode: 'any', deadband: 0,
+      });
+      expect(heard).not.toBeNull();
+
+      heard!();
+      heard!(); // writes in the same tick make one read
+      await new Promise((r) => setTimeout(r, 20));
+      expect(mockBackend.readCalls).toHaveLength(1);
+      expect(node.send).toHaveBeenCalledWith(expect.objectContaining({ payload: 1 }));
+
+      mockBackend.readValues = { item_0: 2 };
+      heard!();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(node.send).toHaveBeenLastCalledWith(expect.objectContaining({ payload: 2, oldValue: 1 }));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (node as any).listeners('close')[0](() => undefined);
+      expect(stop).toHaveBeenCalled();
+      heard!(); // the poller has stopped: nothing more is read
+      await new Promise((r) => setTimeout(r, 20));
+      expect(mockBackend.readCalls).toHaveLength(2);
+    });
+
     it('handles close event by stopping poller and removing listener', () => {
       const node = createNodeContext();
 

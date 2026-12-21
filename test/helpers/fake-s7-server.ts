@@ -16,6 +16,8 @@ export class FakeS7Server {
   acceptRemoteTSAP?: number;
   /** Remote TSAPs asked for */
   connectTSAPs: Array<{ local: number; remote: number }> = [];
+  /** Each connect request's COTP part, from its length byte */
+  connectRequests: Buffer[] = [];
   /** Each S7comm job's parameter block */
   jobs: Buffer[] = [];
   /** Answer for an item that isn't S7ANY: return code, transport size, data */
@@ -24,6 +26,10 @@ export class FakeS7Server {
   onOtherWrite?: (spec: Buffer, data: Buffer) => number;
   /** When set, the server sends nothing back for jobs */
   silent = false;
+  /** Whole answers (S7comm PDUs, e.g. captured from a PLC) for the next ReadVar/WriteVar jobs, in turn */
+  recorded: Buffer[] = [];
+  /** Each job as sent, the whole S7comm PDU */
+  jobPdus: Buffer[] = [];
 
   constructor() {
     this.server = createServer((socket) => {
@@ -81,6 +87,7 @@ export class FakeS7Server {
         at += 2 + len;
       }
       this.connectTSAPs.push({ local, remote });
+      this.connectRequests.push(Buffer.from(frame.subarray(4)));
       if (this.acceptRemoteTSAP !== undefined && remote !== this.acceptRemoteTSAP) {
         // Disconnect request
         socket.write(tpkt(Buffer.from([0x06, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00])));
@@ -98,7 +105,15 @@ export class FakeS7Server {
     const params = s7.subarray(10, 10 + paramLength);
     const data = s7.subarray(10 + paramLength, 10 + paramLength + dataLength);
     this.jobs.push(Buffer.from(params));
+    this.jobPdus.push(Buffer.from(s7));
     const fn = params[0];
+    const recorded = fn !== 0xf0 ? this.recorded.shift() : undefined;
+    if (recorded) {
+      const answer = Buffer.from(recorded);
+      answer.writeUInt16BE(ref, 4);
+      socket.write(tpkt(Buffer.concat([Buffer.from([0x02, 0xf0, 0x80]), answer])));
+      return;
+    }
     if (fn === 0xf0) {
       const answer = Buffer.from(params);
       answer.writeUInt16BE(Math.min(this.pduSize, params.readUInt16BE(6)), 6);

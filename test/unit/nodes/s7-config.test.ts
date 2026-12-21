@@ -205,6 +205,109 @@ describe('s7-config node', () => {
         expect(build({ plcType: 'SINUMERIK' }).s7Config.slot).toBe(4);
         expect(build({ plcType: 'S7-200 SMART' }).s7Config.slot).toBe(1);
       });
+
+      describe('S7 routing', () => {
+        const routed = (patch: Record<string, unknown> = {}) =>
+          build({ backend: 's7comm', routingSubnet: '0152-0013', routingAddress: '2', routingRack: '0', routingSlot: '2', ...patch });
+
+        it('routes when a subnet ID is set, with the target address, rack and slot', () => {
+          expect(routed().s7Config.routing).toEqual({ subnetId: [0x0152, 0x0013], address: [2], rack: 0, slot: 2 });
+          expect(routed({ routingAddress: '192.168.2.10', routingSlot: '3' }).s7Config.routing)
+            .toEqual({ subnetId: [0x0152, 0x0013], address: [192, 168, 2, 10], rack: 0, slot: 3 });
+          expect(routed().configError).toBeNull();
+        });
+
+        it('takes the subnet ID in the forms people write it', () => {
+          for (const text of ['0152-0013', '0152 0013', '01520013', '0x0152:0x0013', '152-13']) {
+            expect(routed({ routingSubnet: text }).s7Config.routing.subnetId).toEqual([0x0152, 0x0013]);
+          }
+        });
+
+        it('defaults the target to rack 0, slot 2 (an S7-300)', () => {
+          expect(build({ backend: 's7comm', routingSubnet: '0001-0002', routingAddress: '5' }).s7Config.routing)
+            .toMatchObject({ rack: 0, slot: 2 });
+        });
+
+        it('does not route without a subnet ID, or on a backend that cannot', () => {
+          expect(build({ backend: 's7comm', routingAddress: '2' }).s7Config.routing).toBeUndefined();
+          expect(routed({ backend: 'snap7' }).s7Config.routing).toBeUndefined();
+          expect(routed({ backend: 'sinumerik' }).s7Config.routing).toMatchObject({ address: [2] });
+        });
+
+        it('says what is wrong with the routing settings', () => {
+          expect(routed({ routingSubnet: '0152' }).configError).toMatch(/routing subnet ID: "0152" is not an S7 subnet ID/);
+          expect(routed({ routingAddress: '127' }).configError).toMatch(/routing target: "127" is neither an MPI\/PROFIBUS address \(0 to 126\) nor an IPv4 address/);
+          expect(routed({ routingAddress: '' }).configError).toMatch(/routing target: ""/);
+          expect(routed({ routingRack: '8' }).configError).toMatch(/routing rack: 8 \(expected 0-7\)/);
+          expect(routed({ routingSlot: '32' }).configError).toMatch(/routing slot: 32 \(expected 0-31\)/);
+          expect(routed({ localTSAP: '0100', remoteTSAP: '0102' }).configError).toMatch(/routing: leave the TSAPs empty/);
+        });
+      });
+
+      describe('S7 server', () => {
+        it('listens on every address unless told one, and passes memory and access settings', () => {
+          const node = build({
+            backend: 'server', host: '', serverMemory: 'DB1:100 DB5:20 M:64', serverReadOnly: true, serverAllowedClients: '192.168.0.10, fe80::1',
+          });
+          expect(node.s7Config.host).toBe('0.0.0.0');
+          expect(node.s7Config.port).toBe(102);
+          expect(node.s7Config.server).toEqual({
+            dbs: [{ number: 1, size: 100 }, { number: 5, size: 20 }], m: 64, i: 1024, q: 1024, c: 256, t: 256,
+            readOnly: true, allowedClients: ['192.168.0.10', 'fe80::1'],
+          });
+          expect(node.configError).toBeNull();
+        });
+
+        it('offers DB1 of 1024 bytes on a config node saved before the setting existed', () => {
+          expect(build({ backend: 'server' }).s7Config.server).toMatchObject({ dbs: [{ number: 1, size: 1024 }], readOnly: false, allowedClients: [] });
+        });
+
+        it('says what is wrong with the memory or the allowed clients', () => {
+          expect(build({ backend: 'server', serverMemory: 'DB1:0' }).configError).toBe('memory: "DB1:0": a data block has 1 to 65535 bytes');
+          expect(build({ backend: 'server', serverAllowedClients: 'plc1' }).configError).toBe('allowed clients: "plc1" is not an IP address');
+        });
+
+        it('has no server settings on the other backends', () => {
+          expect(build({ backend: 'nodes7', serverMemory: 'DB1:10' }).s7Config.server).toBeUndefined();
+        });
+      });
+    });
+
+    describe('with the S7 server backend', () => {
+      it('logs its clients and lists them in the status', async () => {
+        const { S7ServerBackend } = jest.requireActual('../../../src/backend/server-backend');
+        const { S7commClient } = jest.requireActual('../../../src/core/s7comm-client');
+        const { createServer } = jest.requireActual('net');
+        const probe = createServer();
+        await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+        const port = probe.address().port;
+        await new Promise<void>((r) => probe.close(() => r()));
+
+        (createBackend as jest.Mock).mockReturnValueOnce(new S7ServerBackend());
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const node: any = Object.assign(new EventEmitter(), { log: jest.fn(), warn: jest.fn(), error: jest.fn(), status: jest.fn() });
+        constructorFn.call(node, {
+          id: 'cfgServer', type: 's7-config', backend: 'server', host: '127.0.0.1', port, serverAllowedClients: '127.0.0.1',
+        });
+        while (node.connectionManager.getState() !== 'connected') await new Promise((r) => setTimeout(r, 5));
+        expect(node.log).toHaveBeenCalledWith(`S7 server listening on 127.0.0.1:${port}`);
+
+        const client = new S7commClient('test');
+        await client.connect({ host: '127.0.0.1', port, localTSAP: 0x0100, remoteTSAP: 0x0102, connectTimeout: 1000, requestTimeout: 1000 });
+        expect(node.getStatus().clients).toEqual([expect.stringMatching(/^127\.0\.0\.1:\d+$/)]);
+        expect(node.log).toHaveBeenCalledWith(expect.stringMatching(/^S7 server: 127\.0\.0\.1:\d+ connected$/));
+        client.close();
+
+        await new Promise<void>((resolve) => node.listeners('close')[0](resolve));
+        expect(node.connectionManager.getState()).toBe('disconnected');
+      });
+
+      it('has no client list on the other backends', () => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const node: any = Object.assign(new EventEmitter(), { log: jest.fn(), warn: jest.fn(), error: jest.fn(), status: jest.fn() });
+        constructorFn.call(node, { id: 'cfgPlain', type: 's7-config', host: '10.0.0.1', autoConnect: false });
+        expect(node.getStatus()).not.toHaveProperty('clients');
+      });
     });
 
     describe('auto connect and dynamic control', () => {

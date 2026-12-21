@@ -60,7 +60,8 @@ const NAMED_VARIABLES: Record<string, NamedVariable> = {
   '/Channel/Spindle/actSpeed': v('C', 0x72, 0x0002, 'LREAL'),
   '/Channel/Spindle/speedOvr': v('C', 0x72, 0x0004, 'LREAL'),
   '/Channel/Spindle/turnState': v('C', 0x72, 0x0009, 'WORD'),
-  '/Channel/ProgramPointer/progName': v('C', 0x7d, 0x0003, 'STRING', 32),
+  '/Channel/ProgramInfo/progName': v('C', 0x7d, 0x0003, 'STRING', 32),
+  '/Channel/ProgramPointer/progName': v('C', 0x7a, 0x0005, 'STRING', 32),
   '/Channel/ProgramInfo/msg': v('C', 0x7d, 0x0001, 'STRING', 128),
   '/Channel/ProgramInfo/workPandProgName': v('C', 0x7d, 0x0010, 'STRING', 160),
   '/Channel/ProgramInfo/selectedWorkPProg': v('C', 0x7d, 0x0023, 'STRING', 160),
@@ -179,7 +180,9 @@ const isBigEndian = (n: NckAddress): boolean => n.area === 5 || n.area === 6;
 export function decodeNck(addr: S7Address, data: Buffer, options: { int64?: Int64Mode } = {}): unknown {
   const size = nckValueSize(addr);
   const count = addr.arrayLength ?? 1;
-  if (data.length < size * count) {
+  // A single string may come shorter than its declared length; a line range must be complete
+  const shortString = addr.dataType === 'STRING' && count === 1;
+  if (data.length < size * count && !shortString) {
     throw new S7Error(S7ErrorCode.READ_FAILED, `The NCK sent ${data.length} bytes for ${formatNck(addr)}, which needs ${size * count}`);
   }
   const values: unknown[] = [];

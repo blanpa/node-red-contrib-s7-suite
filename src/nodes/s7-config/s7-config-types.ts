@@ -29,4 +29,6 @@ export interface S7ConnectionReport extends ConnectionStatus {
   autoConnect: boolean;
   allowDynamic: boolean;
   configError: string | null;
+  /** server backend: the PLCs and HMIs connected, as "address:port" */
+  clients?: string[];
 }

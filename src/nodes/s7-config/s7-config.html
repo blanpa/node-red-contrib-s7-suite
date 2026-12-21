@@ -382,7 +382,23 @@
       autoConnect: { value: true },
       allowDynamic: { value: false },
       writePort: { value: '', validate: function (v) { return v === '' || v === undefined || (/^\d+$/.test(String(v)) && v >= 1 && v <= 65535); } },
-      tlsFingerprint: { value: '', validate: function (v) { return !v || /^[0-9a-f]{64}$/i.test(String(v).replace(/[\s:]/g, '')); } }
+      tlsFingerprint: { value: '', validate: function (v) { return !v || /^[0-9a-f]{64}$/i.test(String(v).replace(/[\s:]/g, '')); } },
+      // S7 routing (s7comm, sinumerik): a subnet ID switches it on
+      routingSubnet: { value: '', validate: function (v) { return !v || /^(0x)?[0-9a-f]{1,4}\s*[-:.\s]\s*(0x)?[0-9a-f]{1,4}$|^(0x)?[0-9a-f]{8}$/i.test(String(v).trim()); } },
+      routingAddress: { value: '', validate: function (v) {
+        if (!this.routingSubnet || (this.backend !== 's7comm' && this.backend !== 'sinumerik')) return true;
+        var text = String(v || '').trim();
+        if (/^\d{1,3}$/.test(text)) return Number(text) <= 126;
+        return /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(text) && text.split('.').every(function (n) { return Number(n) <= 255; });
+      } },
+      routingRack: { value: 0, validate: function (v) { return v === '' || v === undefined || (/^\d+$/.test(String(v)) && v >= 0 && v <= 7); } },
+      routingSlot: { value: 2, validate: function (v) { return v === '' || v === undefined || (/^\d+$/.test(String(v)) && v >= 0 && v <= 31); } },
+      // Server: memory and who may connect
+      serverMemory: { value: 'DB1:1024', validate: function (v) {
+        return String(v || '').split(/[\s,;]+/).every(function (e) { return e === '' || /^(DB\s*\d+|[MIQCTEA])\s*[:=]\s*\d+$/i.test(e); });
+      } },
+      serverReadOnly: { value: false },
+      serverAllowedClients: { value: '' }
     },
     credentials: {
       user: { type: 'text' },
@@ -456,11 +472,23 @@
             && String(portInput.typedInput('value')) === String(portFor(lastBackend))) {
           portInput.typedInput('value', portFor(val));
         }
+        // The server listens on an address of this machine: swap the default host with it
+        var hostInput = $('#node-config-input-host');
+        if (hostInput.typedInput('type') === 'str') {
+          var host = String(hostInput.typedInput('value'));
+          if (val === 'server' && host === '192.168.0.1') hostInput.typedInput('value', '0.0.0.0');
+          if (val !== 'server' && lastBackend === 'server' && host === '0.0.0.0') hostInput.typedInput('value', '192.168.0.1');
+        }
+        $('#s7c-host-label').text(val === 'server' ? 'Listen on' : 'Host');
         lastBackend = val;
-        // Rack, slot and TSAPs are S7comm's; FETCH/WRITE and the Web API have none
-        var s7comm = val !== 'webapi' && val !== 'fetchwrite';
+        // Rack, slot and TSAPs are S7comm's; FETCH/WRITE and the Web API have none, the server takes any
+        var s7comm = val !== 'webapi' && val !== 'fetchwrite' && val !== 'server';
         $('.s7comm-row').toggle(s7comm);
         $('.tsap-row').toggle(s7comm);
+        $('.plctype-row').toggle(val !== 'server');
+        $('.routing-row').toggle(val === 's7comm' || val === 'sinumerik');
+        $('.routing-target-row').toggle((val === 's7comm' || val === 'sinumerik') && String($('#node-config-input-routingSubnet').val()).trim() !== '');
+        $('.server-row').toggle(val === 'server');
         $('.fetchwrite-row').toggle(val === 'fetchwrite');
         $('.webapi-row').toggle(val === 'webapi');
         $('.password-row').toggle(val === 'snap7' || val === 'webapi');
@@ -474,6 +502,7 @@
         }
       }
       $('#node-config-input-backend').on('change', updateBackendInfo);
+      $('#node-config-input-routingSubnet').on('input change', updateBackendInfo);
       setTimeout(updateBackendInfo, 200);
     }
   });
@@ -498,7 +527,7 @@
     <input type="text" id="node-config-input-name" placeholder="Name">
   </div>
   <div class="form-row">
-    <label for="node-config-input-host"><i class="fa fa-globe"></i> Host</label>
+    <label for="node-config-input-host"><i class="fa fa-globe"></i> <span id="s7c-host-label">Host</span></label>
     <input type="text" id="node-config-input-host" placeholder="192.168.0.1" style="width: calc(100% - 155px);">
     <input type="hidden" id="node-config-input-hostType">
   </div>
@@ -507,7 +536,7 @@
     <input type="text" id="node-config-input-port" placeholder="102" style="width: calc(100% - 155px);">
     <input type="hidden" id="node-config-input-portType">
   </div>
-  <div class="form-row">
+  <div class="form-row plctype-row">
     <label for="node-config-input-plcType"><i class="fa fa-microchip"></i> PLC Type</label>
     <select id="node-config-input-plcType">
       <option value="S7-200">S7-200</option>
@@ -537,9 +566,11 @@
       <option value="sim">Simulator &mdash; no PLC needed, generates test data</option>
       <option value="nodes7">nodes7 &mdash; pure JS, works everywhere, no block listing</option>
       <option value="snap7">snap7 &mdash; native C, fast, block listing &amp; SZL reads</option>
+      <option value="s7comm">S7comm &mdash; pure JS, S7 routing to MPI / PROFIBUS CPUs</option>
       <option value="sinumerik">SINUMERIK &mdash; NC variables of an 840D / 828D (S7comm)</option>
       <option value="fetchwrite">FETCH/WRITE &mdash; S5, S5 gateways, S7 CPs with FETCH/WRITE</option>
-      <option value="webapi">Web API &mdash; S7-1500 / S7-1200 tags by name over HTTPS</option>
+      <option value="webapi">Web API &mdash; S7-1500 / S7-1200 G2 tags by name over HTTPS</option>
+      <option value="server">S7 server &mdash; Node-RED acts as a PLC for PUT/GET, HMIs, SCADA</option>
     </select>
   </div>
   <div id="snap7-warning" class="form-tips s7c-tip" style="display:none;"><i class="fa fa-warning"></i> <b>node-snap7</b> is not installed. It is an optional native C library that requires a C compiler to build.<br>
@@ -557,6 +588,12 @@
     <div id="backend-info-snap7" class="form-tips s7c-tip" style="display:none;">
       <b>snap7:</b> Native C library via node-snap7 &mdash; supports all features including fast block listing, SZL reads, and CPU diagnostics. Requires a C compiler for installation.
     </div>
+    <div id="backend-info-s7comm" class="form-tips s7c-tip" style="display:none;">
+      <b>S7comm:</b> Our own S7comm client in pure JS: reads and writes DB, M, I, Q, C and T of an S7-300/400/1200/1500 without a native module. With <b>Routing</b> it reaches a CPU in another S7 subnet (MPI, PROFIBUS, another Ethernet) through the CPU or CP at Host, whose rack and slot go above. No block listing or SZL reads.
+    </div>
+    <div id="backend-info-server" class="form-tips s7c-tip" style="display:none;">
+      <b>S7 server:</b> Node-RED answers like a PLC on Port (102 is where PLCs and HMIs connect). The read, write and trigger nodes work on its memory; other PLCs (PUT/GET with an S7 connection to an unspecified partner), HMIs and SCADA read and write it over the network. A trigger fires as soon as one of them writes. The memory starts zeroed and is not kept across a deploy.
+    </div>
     <div id="backend-info-sinumerik" class="form-tips s7c-tip" style="display:none;">
       <b>SINUMERIK:</b> Reads and writes NC variables (<code>/Channel/State/actParts</code>, <code>NCK:C1/SMA/2/1:LREAL</code>) and the PLC's memory over S7comm, pure JS. The NCK of an 840D sl is rack 0, <b>slot 4</b> (its PLC slot 2); an 828D needs TSAPs local <code>0x0400</code>, remote <code>0x0D04</code>.
     </div>
@@ -564,8 +601,44 @@
       <b>FETCH/WRITE:</b> The S5 protocol of CP 1430 TCP, S5 Ethernet gateways and S7 CPs (CP 343-1, 443-1, 1543-1). <b>Port</b> is the CP's FETCH PASSIVE connection, <b>Write port</b> its WRITE PASSIVE one (empty: read only). DBs are addressed in words: on an S7 CP untick "S7 addressing mode". DB1 to DB255.
     </div>
     <div id="backend-info-webapi" class="form-tips s7c-tip" style="display:none;">
-      <b>Web API:</b> S7-1500 (FW V2.8+) and S7-1200 tags by name, optimized blocks included: <code>"MyDB".speed</code>. Needs the web server on, the tags "Accessible from HMI/OPC UA/Web API", and a user with the rights in the CPU's user management. Slower than S7comm: for values that change fast, poll less often.
+      <b>Web API:</b> S7-1500 (FW V2.8+) and S7-1200 G2 tags by name, optimized blocks included: <code>"MyDB".speed</code>. Needs the web server on, the tags "Accessible from HMI/OPC UA/Web API" (and their DB "accessible from Web server"), and a user with the rights in the CPU's user management. Slower than S7comm: for values that change fast, poll less often.
     </div>
+  </div>
+  <div class="form-row routing-row" style="display:none;">
+    <label for="node-config-input-routingSubnet"><i class="fa fa-random"></i> Routing subnet</label>
+    <input type="text" id="node-config-input-routingSubnet" placeholder="S7 subnet ID, e.g. 0152-0013 (empty: no routing)">
+  </div>
+  <div class="form-row routing-row routing-target-row" style="display:none;">
+    <label for="node-config-input-routingAddress"><i class="fa fa-crosshairs"></i> Routing target</label>
+    <input type="text" id="node-config-input-routingAddress" placeholder="MPI/PROFIBUS address (e.g. 2) or IP address">
+  </div>
+  <div class="form-row routing-row routing-target-row" style="display:none;">
+    <label for="node-config-input-routingRack"><i class="fa fa-server"></i> Target rack / slot</label>
+    <input type="text" id="node-config-input-routingRack" placeholder="0" style="width: 60px;">
+    <span>/</span>
+    <input type="text" id="node-config-input-routingSlot" placeholder="2" style="width: 60px;">
+  </div>
+  <div class="form-tips s7c-tip routing-row" style="display:none;">
+    <small>Reach a CPU in another subnet through the CPU or CP at Host (Rack and Slot above are that CPU's). The subnet ID is in STEP 7 / TIA Portal in the properties of the target's network (MPI, PROFIBUS). The gateway needs both networks in its downloaded hardware configuration. Leave the TSAPs empty.</small>
+  </div>
+  <div class="form-row server-row" style="display:none;">
+    <label for="node-config-input-serverMemory"><i class="fa fa-database"></i> Memory</label>
+    <input type="text" id="node-config-input-serverMemory" placeholder="DB1:1024 DB2:256">
+  </div>
+  <div class="form-tips s7c-tip server-row" style="display:none;">
+    <small>Data blocks as <code>DB&lt;number&gt;:&lt;bytes&gt;</code>; other DBs don't exist. Optionally the sizes of <code>M</code>, <code>I</code>, <code>Q</code> in bytes and how many counters <code>C</code> and timers <code>T</code>, e.g. <code>M:4096 C:64</code>. Defaults: M, I and Q 1024 bytes, 256 counters and timers.</small>
+  </div>
+  <div class="form-row server-row" style="display:none;">
+    <label for="node-config-input-serverReadOnly"><i class="fa fa-lock"></i> Read only</label>
+    <input type="checkbox" id="node-config-input-serverReadOnly" style="display:inline-block; width:auto; vertical-align:top;">
+    <span style="color:var(--red-ui-tertiary-text-color, #888); font-size:0.85em;">PLCs and HMIs may read, not write (the flow still can)</span>
+  </div>
+  <div class="form-row server-row" style="display:none;">
+    <label for="node-config-input-serverAllowedClients"><i class="fa fa-shield"></i> Allowed clients</label>
+    <input type="text" id="node-config-input-serverAllowedClients" placeholder="IP addresses, e.g. 192.168.0.10 192.168.0.11 (empty: any)">
+  </div>
+  <div class="form-tips s7c-tip server-row" style="display:none;">
+    <small>S7comm has no login: anyone who reaches the port can read and write. Name the PLCs and HMIs that may connect, and keep the port off networks that don't need it.</small>
   </div>
   <div class="form-row fetchwrite-row" style="display:none;">
     <label for="node-config-input-writePort"><i class="fa fa-plug"></i> Write port</label>
@@ -657,7 +730,7 @@
   <h3>Properties</h3>
   <dl class="message-properties">
     <dt>Host <span class="property-type">string | env</span></dt>
-    <dd>IP address or hostname of the PLC</dd>
+    <dd>IP address or hostname of the PLC. S7 server: the address to listen on, <code>0.0.0.0</code> for all</dd>
     <dt>Port <span class="property-type">number | env</span></dt>
     <dd>TCP port: 102 for S7comm (nodes7, snap7, SINUMERIK), 443 for the Web API, the FETCH connection's port for FETCH/WRITE</dd>
     <dt class="optional">Write port <span class="property-type">number</span></dt>
@@ -726,20 +799,21 @@
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">Simulator</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">nodes7</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">snap7</th>
+        <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">S7comm</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">SINUMERIK</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">FETCH/WRITE</th>
         <th style="padding:4px 8px;text-align:center;border-bottom:2px solid var(--red-ui-tertiary-border-color, #90CAF9);">Web API</th>
       </tr>
     </thead>
     <tbody>
-      <tr><td style="padding:3px 8px;">Language</td><td style="text-align:center;">JS (built-in)</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Native C</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td></tr>
-      <tr><td style="padding:3px 8px;">Requires PLC</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td></tr>
-      <tr><td style="padding:3px 8px;">Requires C compiler</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td></tr>
-      <tr><td style="padding:3px 8px;">Read / Write</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">NC variables, DB/M/I/Q</td><td style="text-align:center;">DB/M/I/Q/C/T</td><td style="text-align:center;">Tags by name</td></tr>
-      <tr><td style="padding:3px 8px;">Trigger (polling)</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes (slower)</td></tr>
-      <tr><td style="padding:3px 8px;">Browse (block listing)</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Native API (fast)</td><td style="text-align:center;">Named NC variables</td><td style="text-align:center;">No</td><td style="text-align:center;">Tags by name</td></tr>
-      <tr><td style="padding:3px 8px;">SZL / CPU diagnostics</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Mode, clock, diagnostic buffer</td></tr>
-      <tr><td style="padding:3px 8px;">Best for</td><td style="text-align:center;">Development</td><td style="text-align:center;">Production (easy setup)</td><td style="text-align:center;">Production (full features)</td><td style="text-align:center;">Machine tools</td><td style="text-align:center;">S5 and older plants</td><td style="text-align:center;">Optimized blocks</td></tr>
+      <tr><td style="padding:3px 8px;">Language</td><td style="text-align:center;">JS (built-in)</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Native C</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td><td style="text-align:center;">Pure JS</td></tr>
+      <tr><td style="padding:3px 8px;">Requires PLC</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td></tr>
+      <tr><td style="padding:3px 8px;">Requires C compiler</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td></tr>
+      <tr><td style="padding:3px 8px;">Read / Write</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes, also routed</td><td style="text-align:center;">NC variables, DB/M/I/Q</td><td style="text-align:center;">DB/M/I/Q/C/T</td><td style="text-align:center;">Tags by name</td></tr>
+      <tr><td style="padding:3px 8px;">Trigger (polling)</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes (slower)</td></tr>
+      <tr><td style="padding:3px 8px;">Browse (block listing)</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Native API (fast)</td><td style="text-align:center;">No</td><td style="text-align:center;">Named NC variables</td><td style="text-align:center;">No</td><td style="text-align:center;">Tags by name</td></tr>
+      <tr><td style="padding:3px 8px;">SZL / CPU diagnostics</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Mode, clock, diagnostic buffer</td></tr>
+      <tr><td style="padding:3px 8px;">Best for</td><td style="text-align:center;">Development</td><td style="text-align:center;">Production (easy setup)</td><td style="text-align:center;">Production (full features)</td><td style="text-align:center;">CPUs behind a gateway</td><td style="text-align:center;">Machine tools</td><td style="text-align:center;">S5 and older plants</td><td style="text-align:center;">Optimized blocks</td></tr>
     </tbody>
   </table>
   <p style="margin-top:8px;"><b>Recommendation:</b> Use <b>nodes7</b> if you just need Read/Write/Trigger &mdash; it works everywhere without compilation.
@@ -747,6 +821,25 @@
   Use <b>Simulator</b> for development and testing without a PLC.</p>
   <p><code>node-snap7</code> is listed as an optional dependency. If compilation fails during <code>npm install</code>,
   the package still installs successfully &mdash; only the snap7 backend will be unavailable.</p>
+  <h3>S7 routing</h3>
+  <p>With the <b>S7comm</b> or <b>SINUMERIK</b> backend, a CPU that has no Ethernet of its own (an S7-300 on MPI or PROFIBUS, an 840D powerline NCK) is reached through a CPU or CP that has, as STEP 7 does for "PG routing":</p>
+  <ul>
+    <li><b>Host, Rack, Slot:</b> the CPU or CP Node-RED connects to (the gateway).</li>
+    <li><b>Routing subnet:</b> the S7 subnet ID of the target's network, as in its properties in STEP 7 / TIA Portal (e.g. <code>0152-0013</code>).</li>
+    <li><b>Routing target:</b> the target's MPI or PROFIBUS address, or its IP address in another Ethernet subnet.</li>
+    <li><b>Target rack / slot:</b> where the target CPU sits (an S7-300: 0 / 2).</li>
+  </ul>
+  <p>The gateway must know both networks: they are in its hardware configuration, and it is downloaded.</p>
+  <h3>S7 server</h3>
+  <p>With the <b>S7 server</b> backend Node-RED is the PLC: it listens on <b>Port</b> (and the address <b>Listen on</b>, <code>0.0.0.0</code> for all), and other PLCs, HMIs and SCADA systems connect to it as to an S7-300. The read, write and trigger nodes on this config node read and write its memory; a trigger looks again as soon as a client writes, so it sees each change without waiting for its interval.</p>
+  <ul>
+    <li><b>Memory:</b> the data blocks with their sizes (<code>DB1:1024 DB10:256</code>), optionally <code>M</code>, <code>I</code>, <code>Q</code> (bytes), <code>C</code> and <code>T</code> (how many). Everything starts at zero and is lost on deploy.</li>
+    <li><b>A PLC as client:</b> in TIA Portal an S7 connection to an "unspecified" partner with Node-RED's IP address, then PUT and GET (S7-1200/1500: allow PUT/GET); in STEP 7 an S7 connection in NetPro. Any rack, slot or TSAP is accepted.</li>
+    <li><b>Port 102</b> needs root rights on Linux: <code>sudo setcap cap_net_bind_service=+ep $(which node)</code>, or listen on e.g. 1102 and forward 102 to it (Docker <code>-p 102:1102</code>).</li>
+    <li><b>Security:</b> S7comm has no login. Set <b>Allowed clients</b> and <b>Read only</b> where they fit.</li>
+    <li>Not offered: SZL lists, the clock, block functions, start/stop &mdash; a client asking for them gets "not available".</li>
+  </ul>
+  <p><code>msg.action</code> <code>"status"</code> lists the connected clients in <code>clients</code>.</p>
   <h3>SINUMERIK</h3>
   <p>The NCK is its own S7comm partner, next to the PLC:</p>
   <ul>

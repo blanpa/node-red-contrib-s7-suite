@@ -140,7 +140,11 @@ export = function (RED: NodeAPI): void {
     serverNode.connectionManager.on('stateChanged', updateStatus);
     updateStatus({ newState: serverNode.connectionManager.getState() });
 
+    // On the server backend, look as soon as a PLC or HMI has written, not only at the next poll
+    const stopListening = serverNode.connectionManager.getBackend().onRemoteWrite?.(() => poller.pollSoon());
+
     this.on('close', (done: () => void) => {
+      stopListening?.();
       poller.stop();
       poller.removeAllListeners();
       if (serverNode) {

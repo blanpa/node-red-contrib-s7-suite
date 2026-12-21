@@ -1,9 +1,7 @@
 import { IS7Backend } from './s7-backend.interface';
-import { RawAreaBackend } from './raw-area-backend';
-import { S7ConnectionConfig } from '../types/s7-connection';
+import { S7commBackend } from './s7comm-backend';
 import { S7ReadItem, S7ReadResult, S7WriteItem } from '../types/s7-address';
-import { S7BlockInfo, S7BlockList, S7BlockType } from '../types/s7-browse';
-import { describeReturnCode, S7commClient } from '../core/s7comm-client';
+import { describeReturnCode } from '../core/s7comm-client';
 import { decodeNck, encodeNck, formatNck, nckItem, nckValueSize, parseNck } from '../core/nck';
 import { S7Error, S7ErrorCode } from '../utils/error-codes';
 
@@ -16,46 +14,14 @@ const PING_VARIABLE = parseNck('/Nck/State/numAlarms')!;
 /**
  * SINUMERIK 840D sl / 840D powerline / 828D: NC variables (area NCK) over our own S7comm client,
  * since nodes7 and snap7 can't send their request items. Memory areas (DB, M, I, Q) work too, for
- * a connection to the PLC part.
+ * a connection to the PLC part, and so does routing (an 840D powerline's NCK behind the PLC).
  *
  * The NCK is its own S7comm partner: on an 840D sl it is rack 0, slot 4 (the PLC is slot 2), on
  * an 840D powerline behind an MPI gateway slot 3, on an 828D local TSAP 0x0400 and remote 0x0D04.
  */
-export class SinumerikBackend extends RawAreaBackend implements IS7Backend {
+export class SinumerikBackend extends S7commBackend implements IS7Backend {
   protected readonly backendName = 'sinumerik';
-  private client: S7commClient | null = null;
-
-  async connect(config: S7ConnectionConfig): Promise<void> {
-    await this.disconnect();
-    this.readOptions = { int64: config.int64As };
-    const byTsap = config.localTSAP !== undefined && config.remoteTSAP !== undefined;
-    const client = new S7commClient('SINUMERIK');
-    await client.connect({
-      host: config.host,
-      port: config.port || 102,
-      // As snap7 does for rack and slot: a PG connection, 0x01 in the high byte
-      localTSAP: byTsap ? config.localTSAP! : 0x0100,
-      remoteTSAP: byTsap ? config.remoteTSAP! : 0x0100 | ((config.rack * 0x20 + config.slot) & 0xff),
-      connectTimeout: config.connectionTimeout ?? 5000,
-      requestTimeout: config.requestTimeout ?? 3000,
-    });
-    this.client = client;
-  }
-
-  async disconnect(): Promise<void> {
-    this.client?.close();
-    this.client = null;
-  }
-
-  isConnected(): boolean {
-    return this.client !== null && this.client.connected;
-  }
-
-  protected assertConnected(): void {
-    if (!this.client || !this.client.connected) {
-      throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not connected');
-    }
-  }
+  protected readonly linkName = 'SINUMERIK';
 
   /** Reads the NCK's alarm count: a link that is gone fails with DISCONNECTED */
   async ping(): Promise<void> {
@@ -96,32 +62,6 @@ export class SinumerikBackend extends RawAreaBackend implements IS7Backend {
         throw new S7Error(S7ErrorCode.WRITE_FAILED, `Writing ${formatNck(item.address)} failed: ${describeReturnCode(code)}`);
       }
     }
-  }
-
-  async readRawArea(area: number, dbNumber: number, start: number, length: number): Promise<Buffer> {
-    this.assertConnected();
-    return this.client!.readArea(area, dbNumber, start, length);
-  }
-
-  protected async writeRawArea(area: number, dbNumber: number, start: number, _length: number, buffer: Buffer): Promise<void> {
-    this.assertConnected();
-    await this.client!.writeArea(area, dbNumber, start, buffer);
-  }
-
-  async listBlocks(): Promise<S7BlockList> {
-    throw new S7Error(S7ErrorCode.BROWSE_FAILED, 'The sinumerik backend does not list blocks.');
-  }
-
-  async listBlocksOfType(_blockType: S7BlockType): Promise<number[]> {
-    throw new S7Error(S7ErrorCode.BROWSE_FAILED, 'The sinumerik backend does not list blocks.');
-  }
-
-  async getBlockInfo(_blockType: S7BlockType, _blockNumber: number): Promise<S7BlockInfo> {
-    throw new S7Error(S7ErrorCode.BROWSE_FAILED, 'The sinumerik backend does not read block info.');
-  }
-
-  async readSZL(_id: number, _index: number): Promise<Buffer> {
-    throw new S7Error(S7ErrorCode.BROWSE_FAILED, 'The sinumerik backend does not read SZL lists.');
   }
 
   private toResult(item: S7ReadItem, answer: { returnCode: number; data: Buffer }): S7ReadResult {

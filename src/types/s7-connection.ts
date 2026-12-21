@@ -3,7 +3,7 @@ import { Int64Mode } from './s7-address';
 export type PlcType =
   'S7-200' | 'S7-200 SMART' | 'S7-300' | 'S7-400' | 'S7-1200' | 'S7-1500' | 'LOGO' | 'SINUMERIK' | 'S5';
 
-export type BackendType = 'nodes7' | 'snap7' | 'sim' | 'sinumerik' | 'fetchwrite' | 'webapi';
+export type BackendType = 'nodes7' | 'snap7' | 's7comm' | 'sim' | 'sinumerik' | 'fetchwrite' | 'webapi' | 'server';
 
 export type ConnectionState =
   | 'disconnected'
@@ -52,6 +52,41 @@ export interface S7ConnectionConfig {
    * (self-signed) certificate. Unset, the certificate must be signed by a CA the server trusts.
    */
   tlsFingerprint?: string;
+  /** s7comm and sinumerik: reach a CPU in another S7 subnet through the CPU or CP at `host` (rack and slot are that CPU's) */
+  routing?: S7Routing;
+  /** server: what Node-RED offers to the PLCs and HMIs that connect to it (`host` and `port` are where it listens) */
+  server?: S7ServerSettings;
+}
+
+/**
+ * S7 routing: the CPU or CP we connect to passes the connection on to a CPU in another S7 subnet
+ * (MPI, PROFIBUS or another Ethernet), as STEP 7 does for "PG routing". The gateway needs the
+ * networks in its downloaded hardware configuration, so it knows the way.
+ */
+export interface S7Routing {
+  /** The target subnet's S7 subnet ID as STEP 7 shows it: "0152-0013" is [0x0152, 0x0013] */
+  subnetId: [number, number];
+  /** The target's address in that subnet: one byte (MPI or PROFIBUS address) or the four bytes of an IP address */
+  address: number[];
+  /** Rack and slot of the target CPU */
+  rack: number;
+  slot: number;
+}
+
+/** The memory and access rules of the server backend */
+export interface S7ServerSettings {
+  /** Data blocks and their sizes in bytes */
+  dbs: Array<{ number: number; size: number }>;
+  /** Sizes of the bit memory, inputs and outputs in bytes, and the number of counters and timers */
+  m: number;
+  i: number;
+  q: number;
+  c: number;
+  t: number;
+  /** Connected PLCs and HMIs may read but not write */
+  readOnly: boolean;
+  /** The IP addresses that may connect; empty for any */
+  allowedClients: string[];
 }
 
 /** The connection's state and its most recent error, for msg.action "status". */

@@ -31,7 +31,13 @@ describe('NC variables', () => {
       });
       expect(parseNck('/Channel/Spindle/actSpeed[2]')).toMatchObject({ nck: { unit: 1, line: 2 } });
       expect(parseNck('NCK:/Bag/State/opMode')).toMatchObject({ dataType: 'WORD', nck: { area: 1, column: 3 } });
-      expect(parseNck('/Channel/ProgramPointer/progName')).toMatchObject({ dataType: 'STRING', stringLength: 32 });
+      // The running program is ProgramInfo/progName (SPARP); ProgramPointer/progName is in SPARPP
+      expect(parseNck('/Channel/ProgramInfo/progName')).toMatchObject({
+        dataType: 'STRING', stringLength: 32, nck: { area: 2, module: 0x7d, column: 3 },
+      });
+      expect(parseNck('/Channel/ProgramPointer/progName')).toMatchObject({
+        dataType: 'STRING', stringLength: 32, nck: { area: 2, module: 0x7a, column: 5 },
+      });
     });
 
     it('knows every name it lists', () => {
@@ -93,7 +99,10 @@ describe('NC variables', () => {
     it('decodes a string up to its first NUL', () => {
       const name = Buffer.alloc(32);
       name.write('/_N_MPF0');
-      expect(decodeNck(parseNck('/Channel/ProgramPointer/progName')!, name)).toBe('/_N_MPF0');
+      expect(decodeNck(parseNck('/Channel/ProgramInfo/progName')!, name)).toBe('/_N_MPF0');
+      // An NCK may send a string shorter than its declared length
+      expect(decodeNck(parseNck('/Channel/ProgramInfo/progName')!, Buffer.from('/_N_MPF0'))).toBe('/_N_MPF0');
+      expect(() => decodeNck(parseNck('NCK:C1/SPARP/3/1-2:STRING32')!, Buffer.alloc(40))).toThrow('which needs 64');
     });
 
     it('decodes a line range as an array', () => {

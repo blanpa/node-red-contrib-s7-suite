@@ -23,6 +23,8 @@ export class Poller extends EventEmitter {
   private readFn: (() => Promise<Map<string, unknown>>) | null = null;
   // Bumped by stop(), so values from a read still in flight when the poller stops are dropped
   private run = 0;
+  // A pollSoon() is waiting for its tick
+  private soon = false;
 
   constructor(config: PollerConfig) {
     super();
@@ -56,6 +58,19 @@ export class Poller extends EventEmitter {
 
   isRunning(): boolean {
     return this.timer !== null;
+  }
+
+  /**
+   * Polls once more right away, besides the interval: for a change the poller is told about,
+   * such as a PLC writing to the server backend. Calls in the same tick make one poll.
+   */
+  pollSoon(): void {
+    if (!this.timer || this.soon) return;
+    this.soon = true;
+    setImmediate(() => {
+      this.soon = false;
+      if (this.timer) void this.poll();
+    });
   }
 
   updateConfig(update: Partial<PollerConfig>): void {

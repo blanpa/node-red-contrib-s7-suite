@@ -34,25 +34,44 @@ export interface RpcResult {
   error?: { code: number; message: string };
 }
 
-/** Web API error codes (Siemens Web server manual, Web API) */
+/** Web API error codes (Siemens Web server manual, Web API; ApiErrorCode of Siemens' .NET client) */
 const RPC_ERRORS: Record<number, string> = {
   1: 'internal error',
   2: 'permission denied',
   3: 'system is busy',
   4: 'no resources',
+  5: 'system is read-only',
   6: 'not accepted',
+  7: 'partner PLC not accessible',
   100: 'login failed',
   101: 'already authenticated',
   102: 'password expired',
+  103: 'new password does not follow the policy',
+  104: 'new password matches the old one',
+  105: 'infrastructure error (UMC server)',
   200: 'address does not exist',
   201: 'invalid address',
   202: 'not a structure',
   203: 'invalid array index',
   204: 'unsupported address',
   205: 'address is read-only',
+  900: 'invalid timestamp',
+  901: 'timestamp out of range',
+  902: 'invalid time rule',
+  903: 'invalid UTC offset',
+  [-32600]: 'invalid request',
+  [-32601]: 'method not found',
+  [-32602]: 'invalid params',
+  [-32700]: 'parse error',
 };
 
 export const PERMISSION_DENIED = 2;
+
+/**
+ * A session ends after 120 s without a call. Permission denied sooner than this after the token
+ * last worked means the user lacks the right, not that the session ended.
+ */
+const SESSION_SURELY_ALIVE_MS = 100_000;
 
 /** "Invalid address (201)" style text for an error */
 export function describeRpcError(error: { code: number; message?: string }): string {
@@ -107,6 +126,8 @@ export class WebApiClient {
   private agent: https.Agent;
   private token: string | null = null;
   private nextId = 1;
+  /** When the token last worked: at login, or a request without permission denied */
+  private tokenWorked = 0;
 
   constructor(private readonly options: WebApiOptions) {
     const agentOptions: https.AgentOptions = { keepAlive: true, maxSockets: 1, maxCachedSessions: 0 };
@@ -135,6 +156,7 @@ export class WebApiClient {
     const token = (answer.result as { token?: unknown } | undefined)?.token;
     if (typeof token !== 'string') throw new S7Error(S7ErrorCode.CONNECTION_FAILED, 'Web API login returned no token');
     this.token = token;
+    this.tokenWorked = Date.now();
   }
 
   /** Logs out (best effort) and closes the connection */
@@ -147,17 +169,21 @@ export class WebApiClient {
   }
 
   /**
-   * Sends calls in one request, logged in. A session the PLC has ended (it does after about two
-   * minutes without a call) shows as permission denied; then it logs in again and resends once.
+   * Sends calls in one request, logged in. A session the PLC has ended (after 120 s without a
+   * call) shows as permission denied, as a missing right does. Only when the session may have
+   * ended does it log out, log in again and resend once: logging in on every denied call would
+   * use up the PLC's sessions (and, up to FW V3.0, fill its diagnostic buffer).
    */
   async call(calls: RpcCall[]): Promise<RpcResult[]> {
     if (!this.token) throw new S7Error(S7ErrorCode.DISCONNECTED, 'Not logged in to the Web API');
     let answers = await this.send(calls, this.options.requestTimeout);
-    if (answers.some((a) => a.error?.code === PERMISSION_DENIED)) {
-      // Expired, or really not allowed: a fresh login tells them apart
+    const denied = (list: RpcResult[]): boolean => list.some((a) => a.error?.code === PERMISSION_DENIED);
+    if (denied(answers) && Date.now() - this.tokenWorked >= SESSION_SURELY_ALIVE_MS) {
+      await this.send([{ method: 'Api.Logout' }], 1000).catch(() => undefined);
       await this.login();
       answers = await this.send(calls, this.options.requestTimeout);
     }
+    if (!denied(answers)) this.tokenWorked = Date.now();
     return answers;
   }
 

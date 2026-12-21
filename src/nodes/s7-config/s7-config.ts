@@ -1,7 +1,8 @@
 import { NodeAPI, Node, NodeDef } from 'node-red';
+import { isIP, isIPv4 } from 'net';
 import { ConnectionManager } from '../../core/connection-manager';
 import { createBackend, isSnap7Available } from '../../backend/backend-factory';
-import { PlcType, BackendType, PLC_DEFAULT_SLOTS } from '../../types/s7-connection';
+import { PlcType, BackendType, PLC_DEFAULT_SLOTS, S7Routing, S7ServerSettings } from '../../types/s7-connection';
 import { S7ConfigNode } from './s7-config-types';
 import { readValue } from '../../core/data-converter';
 import { parseAddress } from '../../core/address-parser';
@@ -11,6 +12,9 @@ import { parseTiaXml } from '../../core/tia-xml-parser';
 import { nextAddress, nextSchemaField } from '../../core/next-address';
 import { NCK_VARIABLE_NAMES } from '../../core/nck';
 import { S7ReadItem } from '../../types/s7-address';
+import { formatSubnetId } from '../../core/s7comm-client';
+import { parseServerMemory, SERVER_AREA_DEFAULTS } from '../../core/s7-memory';
+import { S7ServerBackend } from '../../backend/server-backend';
 
 interface S7ConfigNodeDef extends NodeDef {
   host: string;
@@ -42,6 +46,17 @@ interface S7ConfigNodeDef extends NodeDef {
   writePort?: number | string;
   /** Web API: SHA-256 fingerprint of the PLC's certificate */
   tlsFingerprint?: string;
+  /** s7comm, sinumerik: S7 subnet ID of the routing target ("0152-0013"); empty for no routing */
+  routingSubnet?: string;
+  /** Its MPI/PROFIBUS address or IP address */
+  routingAddress?: string;
+  routingRack?: number | string;
+  routingSlot?: number | string;
+  /** server: data blocks and area sizes, e.g. "DB1:1024 DB2:256 M:2048" */
+  serverMemory?: string;
+  serverReadOnly?: boolean;
+  /** server: IP addresses that may connect, empty for any */
+  serverAllowedClients?: string;
   // Absent on config nodes saved before these settings existed: auto connect on, dynamic off
   autoConnect?: boolean;
   allowDynamic?: boolean;
@@ -125,8 +140,48 @@ export = function (RED: NodeAPI): void {
     const credentials = ((this as any).credentials ?? {}) as { user?: string; password?: string };
     const writePort = backendType === 'fetchwrite' ? toNum(config.writePort, NaN) : NaN;
 
+    // S7 routing (our own S7comm client only): a subnet ID switches it on
+    const routingField = (): S7Routing | undefined => {
+      const subnetText = String(config.routingSubnet ?? '').trim();
+      if (subnetText === '') return undefined;
+      const subnetId = parseSubnetId(subnetText);
+      if (!subnetId) {
+        fieldErrors.push(`routing subnet ID: "${subnetText}" is not an S7 subnet ID (expected two hex numbers as STEP 7 shows them, such as 0152-0013)`);
+      }
+      const addressText = String(config.routingAddress ?? '').trim();
+      const address = parseRoutingAddress(addressText);
+      if (!address) {
+        fieldErrors.push(`routing target: "${addressText}" is neither an MPI/PROFIBUS address (0 to 126) nor an IPv4 address`);
+      }
+      const rack = toNum(config.routingRack, 0);
+      const slot = toNum(config.routingSlot, 2);
+      if (!Number.isInteger(rack) || rack < 0 || rack > 7) fieldErrors.push(`routing rack: ${rack} (expected 0-7)`);
+      if (!Number.isInteger(slot) || slot < 0 || slot > 31) fieldErrors.push(`routing slot: ${slot} (expected 0-31)`);
+      if (String(config.localTSAP ?? '').trim() !== '' || String(config.remoteTSAP ?? '').trim() !== '') {
+        fieldErrors.push('routing: leave the TSAPs empty; a routed connection is addressed by subnet ID, target address, rack and slot');
+      }
+      return subnetId && address ? { subnetId, address, rack, slot } : undefined;
+    };
+
+    // What the server backend offers, and to whom
+    const serverField = (): S7ServerSettings => {
+      const memory = parseServerMemory(config.serverMemory ?? 'DB1:1024');
+      if ('error' in memory) fieldErrors.push(`memory: ${memory.error}`);
+      const allowedClients = String(config.serverAllowedClients ?? '').split(/[\s,;]+/).filter((c) => c !== '');
+      for (const client of allowedClients) {
+        if (isIP(client) === 0) fieldErrors.push(`allowed clients: "${client}" is not an IP address`);
+      }
+      return {
+        // A bad memory setting is reported above and keeps the server from starting
+        ...('settings' in memory ? memory.settings : { dbs: [], ...SERVER_AREA_DEFAULTS }),
+        readOnly: config.serverReadOnly === true,
+        allowedClients,
+      };
+    };
+
     this.s7Config = {
-      host: strField('host') || '192.168.0.1',
+      // The server listens on every address of this machine unless told one
+      host: strField('host') || (backendType === 'server' ? '0.0.0.0' : '192.168.0.1'),
       port: numField('port', DEFAULT_PORTS[backendType] ?? 102),
       rack: numField('rack', 0),
       slot,
@@ -136,6 +191,8 @@ export = function (RED: NodeAPI): void {
       remoteTSAP: tsapField('remoteTSAP'),
       password: credentials.password || undefined,
       ...(Number.isFinite(writePort) && { writePort }),
+      ...((backendType === 's7comm' || backendType === 'sinumerik') && { routing: routingField() }),
+      ...(backendType === 'server' && { server: serverField() }),
       ...(backendType === 'webapi' && {
         user: credentials.user?.trim() || 'Anonymous',
         tlsFingerprint: String(config.tlsFingerprint ?? '').trim() || undefined,
@@ -164,9 +221,21 @@ export = function (RED: NodeAPI): void {
       if (newState === 'error' || newState === 'disconnected') {
         this.warn(`Connection ${newState}: ${this.s7Config.host}:${this.s7Config.port}`);
       } else if (newState === 'connected') {
-        this.log(`Connected to PLC at ${this.s7Config.host}:${this.s7Config.port}`);
+        this.log(backend instanceof S7ServerBackend
+          ? `S7 server listening on ${this.s7Config.host}:${this.s7Config.port}`
+          : `Connected to PLC at ${this.s7Config.host}:${this.s7Config.port}${this.s7Config.routing
+            ? `, routed to ${this.s7Config.routing.address.join('.')} in subnet ${formatSubnetId(this.s7Config.routing.subnetId)}`
+            : ''}`);
       }
     });
+
+    // The server backend's clients, in the log: a refused one is how a wrong allow list shows
+    const stopClientLog = backend instanceof S7ServerBackend
+      ? backend.onClientEvent((event) => {
+        if (event.type === 'rejected') this.warn(`S7 server refused ${event.client}: ${event.reason}`);
+        else this.log(`S7 server: ${event.client} ${event.type}`);
+      })
+      : undefined;
 
     this.getStatus = () => ({
       id: this.id,
@@ -181,6 +250,7 @@ export = function (RED: NodeAPI): void {
       autoConnect: this.autoConnect,
       allowDynamic: this.allowDynamic,
       configError: this.configError,
+      ...(backend instanceof S7ServerBackend && { clients: backend.listClients() }),
     });
 
     // Without auto connect the connection stays down until a flow sends msg.action "connect"
@@ -191,6 +261,7 @@ export = function (RED: NodeAPI): void {
     }
 
     this.on('close', (done: () => void) => {
+      stopClientLog?.();
       this.connectionManager.disconnect().then(done).catch(done);
     });
   }
@@ -289,7 +360,8 @@ export = function (RED: NodeAPI): void {
 
     try {
       const backend = configNode.connectionManager.getBackend();
-      const isSnap7Backend = configNode.s7Config.backend === 'snap7';
+      // snap7 and the server list their data blocks; the others are probed
+      const listsBlocks = configNode.s7Config.backend === 'snap7' || configNode.s7Config.backend === 'server';
       const addresses: Array<{ address: string; type: string; size: number; info?: string; value?: unknown }> = [];
 
       // A backend that names its tags lists them, with their values
@@ -329,7 +401,7 @@ export = function (RED: NodeAPI): void {
       const areaBufferInfo: Array<{ areaCode: number; dbNumber: number; size: number }> = [];
 
       // Browse DBs
-      if (isSnap7Backend) {
+      if (listsBlocks) {
         try {
           const dbNumbers = await backend.listBlocksOfType('DB');
           for (const dbNum of dbNumbers) {
@@ -476,6 +548,23 @@ function parseTsap(text: string): number | null {
 }
 
 /** The port each backend's protocol listens on, when none is set */
+/** "0152-0013" (STEP 7's form), also "0152 0013", "01520013" or with 0x */
+function parseSubnetId(text: string): [number, number] | null {
+  const pair = /^(?:0x)?([0-9a-f]{1,4})\s*[-:.\s]\s*(?:0x)?([0-9a-f]{1,4})$/i.exec(text);
+  if (pair) return [parseInt(pair[1], 16), parseInt(pair[2], 16)];
+  const joined = /^(?:0x)?([0-9a-f]{4})([0-9a-f]{4})$/i.exec(text);
+  return joined ? [parseInt(joined[1], 16), parseInt(joined[2], 16)] : null;
+}
+
+/** An MPI/PROFIBUS address (one byte) or an IPv4 address (four) */
+function parseRoutingAddress(text: string): number[] | null {
+  if (/^\d{1,3}$/.test(text)) {
+    const n = Number(text);
+    return n <= 126 ? [n] : null;
+  }
+  return isIPv4(text) ? text.split('.').map(Number) : null;
+}
+
 const DEFAULT_PORTS: Partial<Record<BackendType, number>> = { webapi: 443, fetchwrite: 2000 };
 
 function validateConfig(cfg: {

@@ -22,18 +22,32 @@ interface BrowseEntry {
 
 const SIMPLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+interface DiagBufferResult {
+  entries?: Array<{
+    timestamp?: string; status?: string; event?: { textlist_id?: number; text_id?: number };
+    short_text?: string; long_text?: string; help_text?: string;
+  }>;
+  /** Entries in the buffer; without `count` the CPU sends 50 of them */
+  count_current?: number;
+  /** "invalid" when the project has no texts in the language asked for */
+  language?: string;
+}
+
 /**
- * The S7-1500 (FW V2.8 and later) and S7-1200 Web API: JSON-RPC over HTTPS. It reads and writes
+ * The S7-1500 (FW V2.8 and later) and S7-1200 G2 Web API: JSON-RPC over HTTPS. It reads and writes
  * PLC tags by name, optimized blocks included, which S7comm (PUT/GET) can't reach. The tags must
- * be "Accessible from HMI/OPC UA/Web API", and the user needs the rights for what it does
- * (read tags, write tags, change the operating mode, ...) in the CPU's user management.
+ * be "Accessible from HMI/OPC UA/Web API" (and their DB "accessible from Web server"), and the user
+ * needs the rights for what it does (read tags, write tags, change the operating mode, ...) in the
+ * CPU's user management.
  *
- * Values come as the Web API gives them: 64-bit integers as decimal strings, structured types
- * (DTL, DATE_AND_TIME) as objects.
+ * Values come as the Web API gives them: 64-bit integers as decimal strings, DATE_AND_TIME and
+ * S5TIME as objects. DTL and structures are refused whole; their members are read one by one.
  */
 export class WebApiBackend implements IS7Backend {
   private client: WebApiClient | null = null;
   private lost = false;
+  /** The language of the diagnostic texts: English, unless the project has no English texts */
+  private textLanguage = 'en-US';
 
   async connect(config: S7ConnectionConfig): Promise<void> {
     await this.disconnect();
@@ -170,13 +184,18 @@ export class WebApiBackend implements IS7Backend {
   }
 
   async readDiagBuffer(): Promise<DiagnosticEntry[]> {
-    const result = await this.one({ method: 'DiagnosticBuffer.Browse', params: { language: 'en-US' } }, S7ErrorCode.READ_FAILED) as {
-      entries?: Array<{
-        timestamp?: string; status?: string; event?: { textlist_id?: number; text_id?: number };
-        short_text?: string; long_text?: string; help_text?: string;
-      }>;
-    };
-    return (result?.entries ?? []).map((e) => {
+    let result = await this.diagBuffer();
+    if (result.language === 'invalid') {
+      // The texts came as placeholders ("#253, 17"): ask in a language of the project
+      const language = await this.projectLanguage();
+      if (language) {
+        this.textLanguage = language;
+        result = await this.diagBuffer();
+      }
+    }
+    // Without a count the CPU sends 50 entries
+    if ((result.count_current ?? 0) > (result.entries?.length ?? 0)) result = await this.diagBuffer(result.count_current);
+    return (result.entries ?? []).map((e) => {
       const time = e.timestamp ? new Date(e.timestamp) : null;
       return {
         time: time && !Number.isNaN(time.getTime()) ? time : null,
@@ -190,9 +209,29 @@ export class WebApiBackend implements IS7Backend {
     });
   }
 
+  private async diagBuffer(count?: number): Promise<DiagBufferResult> {
+    const params = { language: this.textLanguage, ...(count !== undefined && { count }) };
+    return (await this.one({ method: 'DiagnosticBuffer.Browse', params }, S7ErrorCode.READ_FAILED) ?? {}) as DiagBufferResult;
+  }
+
+  /** The project's active text language (Project.ReadLanguages), if the CPU tells */
+  private async projectLanguage(): Promise<string | undefined> {
+    try {
+      const result = await this.one({ method: 'Project.ReadLanguages' }, S7ErrorCode.READ_FAILED) as {
+        languages?: Array<{ language?: string; active?: boolean }>;
+      };
+      const languages = result?.languages ?? [];
+      return (languages.find((l) => l.active) ?? languages[0])?.language;
+    } catch (err) {
+      if (err instanceof S7Error && err.code === S7ErrorCode.READ_FAILED) return undefined;
+      throw err;
+    }
+  }
+
   /**
    * The PLC's tags: the blocks and tags at the top with no parent, else the parent's members, and
-   * with `deep` their members too (at most 5000 in all). Each has the name to read it by.
+   * with `deep` their members too (at most 5000 in all). Each has the name to read it by. A member
+   * the CPU won't browse (some technology object tags) is listed without its members.
    */
   async browseTags(parent?: string, deep = false): Promise<TagInfo[]> {
     const tags: TagInfo[] = [];
@@ -212,7 +251,11 @@ export class WebApiBackend implements IS7Backend {
           ...(dims && dims.length > 0 && { array: dims.map((d) => ({ start: d.start_index, count: d.count })) }),
         });
         // An array's members are its elements: read the array whole instead
-        if (deep && entry.has_children && !(dims && dims.length > 0)) await visit(name);
+        if (deep && entry.has_children && !(dims && dims.length > 0)) {
+          await visit(name).catch((err: unknown) => {
+            if (!(err instanceof S7Error && err.code === S7ErrorCode.BROWSE_FAILED)) throw err;
+          });
+        }
       }
     };
     await visit(parent);

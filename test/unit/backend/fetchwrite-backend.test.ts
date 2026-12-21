@@ -3,6 +3,7 @@ import { FetchWriteBackend } from '../../../src/backend/fetchwrite-backend';
 import { parseAddress } from '../../../src/core/address-parser';
 import { S7ConnectionConfig } from '../../../src/types/s7-connection';
 import { S7ErrorCode } from '../../../src/utils/error-codes';
+import { until } from '../../helpers/until';
 
 /**
  * A CP with a FETCH PASSIVE and a WRITE PASSIVE connection, each on its own port. Memory by ORG ID
@@ -195,8 +196,7 @@ describe('FetchWriteBackend', () => {
     await backend.connect(config);
     expect(backend.isConnected()).toBe(true);
     cp.dropClients();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(backend.isConnected()).toBe(false);
+    await until(() => !backend.isConnected());
     await expect(backend.read([item('MB0')])).rejects.toMatchObject({ code: S7ErrorCode.DISCONNECTED });
   });
 });

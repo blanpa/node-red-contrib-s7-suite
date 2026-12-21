@@ -31,7 +31,7 @@ interface Call { jsonrpc: string; id: number; method: string; params?: Record<st
 /**
  * A PLC's Web API: POST /api/jsonrpc, single or bulk. A method's handler returns its result, or
  * { error } for a JSON-RPC error. Api.Login checks the users and hands out tokens; every other
- * method needs a valid X-Auth-Token, else it answers error 2 (as the PLC does).
+ * method but Api.Ping and Api.Logout needs a valid X-Auth-Token, else it answers error 2 (as the PLC does).
  */
 export class FakeWebApi {
   port = 0;
@@ -90,12 +90,13 @@ export class FakeWebApi {
       this.tokens.add(t);
       return reply({ result: { token: t } });
     }
-    if (!token || !this.tokens.has(token)) return reply({ error: { code: 2, message: 'Permission denied' } });
+    // As on the PLC: Ping and Logout need no session, and Logout always answers true
     if (call.method === 'Api.Ping') return reply({ result: 'ping-id' });
     if (call.method === 'Api.Logout') {
-      this.tokens.delete(token);
+      if (token) this.tokens.delete(token);
       return reply({ result: true });
     }
+    if (!token || !this.tokens.has(token)) return reply({ error: { code: 2, message: 'Permission denied' } });
     const handler = this.handlers[call.method];
     if (!handler) return reply({ error: { code: -32601, message: 'Method not found' } });
     const result = handler(call.params ?? {});

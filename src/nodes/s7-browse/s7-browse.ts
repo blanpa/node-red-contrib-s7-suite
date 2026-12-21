@@ -118,14 +118,15 @@ export = function (RED: NodeAPI): void {
 
       try {
         const backend = serverNode.connectionManager.getBackend();
-        const isSnap7 = serverNode.s7Config.backend === 'snap7';
+        // snap7 and the server list their data blocks; the others are probed
+        const listsBlocks = serverNode.s7Config.backend === 'snap7' || serverNode.s7Config.backend === 'server';
 
         let result: BrowseResult;
         if (backend.browseTags) {
           this.status({ fill: 'blue', shape: 'ring', text: 'browsing tags' });
           result = await browseTags(serverNode);
-        } else if (isSnap7) {
-          result = await browseSnap7(backend, scope, (progress) => {
+        } else if (listsBlocks) {
+          result = await browseBlockList(backend, scope, (progress) => {
             this.status({
               fill: 'blue',
               shape: 'ring',
@@ -191,7 +192,7 @@ async function browseTags(serverNode: S7ConfigNode): Promise<BrowseResult> {
   };
 }
 
-async function browseSnap7(
+async function browseBlockList(
   backend: IS7Backend,
   scope: BrowseScope[],
   onProgress: (p: { phase: string; current: number; total: number; percent: number }) => void,

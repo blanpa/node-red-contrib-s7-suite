@@ -8,6 +8,12 @@ describe('BackendFactory', () => {
     expect(backend).toBeInstanceOf(NodeS7Backend);
   });
 
+  it('creates the backends written in TypeScript', () => {
+    expect(createBackend('s7comm').constructor.name).toBe('S7commBackend');
+    expect(createBackend('sinumerik').constructor.name).toBe('SinumerikBackend');
+    expect(createBackend('server').constructor.name).toBe('S7ServerBackend');
+  });
+
   it('creates sim backend', () => {
     const backend = createBackend('sim');
     expect(backend).toBeInstanceOf(SimBackend);
