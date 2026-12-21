@@ -2,7 +2,7 @@
 
 [![Sponsor](https://img.shields.io/github/sponsors/blanpa?label=Sponsor&logo=githubsponsors&logoColor=white&color=EA4AAA)](https://github.com/sponsors/blanpa)
 
-Node-RED nodes for Siemens S7 PLC communication with dual backend support.
+Node-RED nodes for Siemens PLCs: S7-200 to S7-1500, LOGO!, SIMATIC S5 and SINUMERIK, with a choice of backends.
 
 ## Overview
 
@@ -24,7 +24,7 @@ s7-suite is a TypeScript-based Node-RED package for communicating with Siemens S
 
 **Smart polling** — The trigger node supports edge detection (`rising`, `falling`, `any`) for booleans and configurable deadband for numeric values, reducing unnecessary messages in flows.
 
-**PLC browsing** — Discover data blocks directly from Node-RED. With snap7 this uses native block listing; with nodes7 a probe-based approach with rate limiting explores the PLC address space safely.
+**PLC browsing** — Discover data blocks directly from Node-RED. With snap7 this uses native block listing, with the Web API it lists the tags by name; the other backends probe the address space with rate limiting.
 
 **Robust connections** — Connection manager with request queuing (max 100), automatic reconnection with exponential backoff, a link check while idle so the node status follows the PLC, and structured error codes (`S7Error` with error code and cause chain).
 
@@ -89,7 +89,7 @@ An S7-300 or S7-400 that only has MPI or PROFIBUS can be reached through a CPU o
 - **Routing target**: the target's MPI or PROFIBUS address, or its IP address in another Ethernet subnet
 - **Target rack / slot**: where the target CPU sits (an S7-300: 0 / 2)
 
-The gateway needs both networks in its hardware configuration, downloaded, so it knows the way; the TSAPs stay empty. Leave **Routing subnet** empty and `s7comm` connects directly, like nodes7 and snap7. It reads and writes DB, M, I, Q, C and T; it does not list blocks or read SZL lists.
+The gateway needs both networks in its hardware configuration, downloaded, so it knows the way; the TSAPs stay empty. Leave **Routing subnet** empty and `s7comm` connects directly, like nodes7 and snap7. It reads and writes DB, M, I, Q, C and T in every data type; `s7-browse` finds its data blocks by probing, and it does not read SZL lists.
 
 #### S7 server
 
@@ -141,7 +141,7 @@ For example `NCK:C1/SMA/2/1:LREAL` is the machine position of axis 1 in channel 
 
 #### FETCH/WRITE
 
-The CP gets two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own port: **Port** is the FETCH one, **Write port** the WRITE one (leave it empty to only read). DBs are addressed in data words on the wire: on an S7 CP untick "S7 addressing mode". The addresses stay the usual byte addresses (`DB10,INT6`, `MW4`); a byte or bit inside a word is read from the whole word and written back with the other byte unchanged. DB1 to DB255, M, I, Q, C and T. The S5 floating point format is the type `KG` (`DB10,KG4`, 4 bytes). No block listing, no SZL, no CPU control.
+The CP gets two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own port: **Port** is the FETCH one, **Write port** the WRITE one (leave it empty to only read). DBs are addressed in data words on the wire: on an S7 CP untick "S7 addressing mode", which is ticked by default. **With it ticked, DB addresses land at the wrong offset and no error says so**, so check a known value first. The addresses stay the usual byte addresses (`DB10,INT6`, `MW4`); a byte or bit inside a word is read from the whole word and written back with the other byte unchanged. DB1 to DB255, M, I, Q, C and T. The S5 floating point format is the type `KG` (`DB10,KG4`, 4 bytes). `s7-browse` finds the DBs by probing. No SZL, no CPU control.
 
 #### Web API
 
@@ -156,7 +156,7 @@ The S7-1500 (FW V2.8 and later) and S7-1200 G2 (CPU 1216/1217 from FW V4.0, 1212
 
 The PLC's certificate is usually its own. Leave **Certificate** empty and deploy: the connection error names its SHA-256 fingerprint, which you check and paste into the field. From then on that certificate, and only that one, is trusted, and it is checked before the password is sent. The PLC ends a session after about two idle minutes; the backend pings while idle and logs in again when needed.
 
-Values come as the Web API gives them: 64-bit integers as decimal strings (write them as strings or BigInt), DATE_AND_TIME and S5TIME as objects; DTL and structures are read member by member. A request takes longer than over S7comm: poll fewer tags, less often. `s7-browse` lists the tags by name with their values.
+Values come as the Web API gives them: 64-bit integers as decimal strings (write them as strings or BigInt), DATE_AND_TIME and S5TIME as objects; DTL and structures are read member by member. A request takes longer than over S7comm: poll fewer tags, less often. `s7-browse` lists the tags by name with their values. The Raw Buffer, Struct and Bit Array outputs of `s7-read` and the Struct mode of `s7-write` work on memory areas, so not with tag names.
 
 ### Addresses and data types
 
@@ -179,7 +179,7 @@ What the numbers after the offset mean depends on the type:
 
 An address with a length reads as an array and is written from an array of exactly that many values; a byte array also accepts a `Buffer`.
 
-Writing bits changes only those bits. For a bit array, both backends read the bytes the bits are in and write them back with the other bits as they were. That is two requests, so if the PLC program changes another bit in those bytes between them, that change is overwritten.
+Writing bits changes only those bits. The backends read the bytes the bits are in and write them back with the other bits as they were (nodes7 only for a bit array: it writes a single bit directly). That is two requests, so if the PLC program changes another bit in those bytes between them, that change is overwritten. The Web API writes a `Bool` tag directly.
 
 | Type | Size | Value in Node-RED | nodes7 backend |
 |------|------|-------------------|----------------|
@@ -191,18 +191,18 @@ Writing bits changes only those bits. For a bit array, both backends read the by
 | `STRING` | length + 2 bytes | string | ✓ (reads need the length in the address) |
 | `DT`, `DTZ` | 8 bytes | `Date` — a PLC `DATE_AND_TIME`, as server-local time (`DT`) or UTC (`DTZ`) | ✓ |
 | `DTL`, `DTLZ` | 12 bytes | `Date` — a PLC `DTL`, as server-local time (`DTL`) or UTC (`DTLZ`) | ✓ |
-| `USINT`, `UINT`, `UDINT` | 1 / 2 / 4 bytes | number | snap7 only |
-| `LINT`, `ULINT` | 8 bytes | number, BigInt or string (see below) | snap7 only |
-| `WSTRING` | 2 × length + 4 bytes | string | writes only; reads need snap7 |
-| `DATE` | 2 bytes | string `YYYY-MM-DD` | snap7 only |
-| `TIME`, `TIME_OF_DAY` | 4 bytes | number (ms) | snap7 only |
-| `S5TIME` | 2 bytes | number (ms) | snap7 only |
-| `DATE_AND_TIME` | 8 bytes | ISO string (UTC) | snap7 only |
-| `KG` | 4 bytes | number — the S5 floating point format | snap7 only |
+| `USINT`, `UINT`, `UDINT` | 1 / 2 / 4 bytes | number | – |
+| `LINT`, `ULINT` | 8 bytes | number, BigInt or string (see below) | only in `s7-read`'s struct mode |
+| `WSTRING` | 2 × length + 4 bytes | string | writes only |
+| `DATE` | 2 bytes | string `YYYY-MM-DD` | – |
+| `TIME`, `TIME_OF_DAY` | 4 bytes | number (ms) | – |
+| `S5TIME` | 2 bytes | number (ms) | – |
+| `DATE_AND_TIME` | 8 bytes | ISO string (UTC) | – |
+| `KG` | 4 bytes | number — the S5 floating point format | – |
 
-The `sinumerik` and `fetchwrite` backends read and write every type as snap7 does. The `webapi` backend takes tag names instead of addresses, and NC variables need the `sinumerik` backend: either one is refused by the other backends with a message that says which backend it needs.
+The `snap7`, `s7comm`, `sinumerik`, `fetchwrite` and `server` backends read and write every type in the table. The `webapi` backend takes tag names instead of addresses, and NC variables need the `sinumerik` backend: either one is refused by the other backends with a message that says which backend it needs.
 
-The `sim` backend supports every type. Counters and timers (`C1`, `T2`) also need the snap7 backend. On the nodes7 backend an unsupported type is reported as an error that names the address, never as a silent `null`.
+The `sim` backend supports every type too. Counters and timers (`C1`, `T2`) work with the same backends, not with nodes7. On the nodes7 backend an unsupported type is reported as an error that names the address, never as a silent `null`.
 
 **Dates** — Writes to `DT`, `DTZ`, `DTL` and `DTLZ` accept a `Date`, an ISO string or milliseconds since 1970. A PLC date has no time zone: use the `Z` form when the PLC keeps UTC, the plain form when it keeps local time.
 
@@ -295,7 +295,7 @@ Any message triggers a read. The node reads the addresses and schema set in it; 
 
 In the editor, **Add address** starts a new row from the one above it, keeping the type and notation: `DB1,REAL0` is followed by `DB1,REAL4`, `DB1.DBD0` by `DB1.DBD4`, `MW10` by `MW12` and `I0.7` by `I1.0`. Arrays and strings move past their whole length, and a label ending in a number counts on (`Temp1`, `Temp2`). The guess is selected, so typing replaces it. The struct schema lists in `s7-read` and `s7-write` do the same for **Add field**: the new field has the previous field's type, and its length for a string, at the next free offset (`STRING` at 2 with length 10 is followed by a `STRING` at 14 with length 10), or the next bit for a `BOOL`. The first field starts at offset 0. Only the name is left to type. A named field without an offset is kept, and the node is marked as not properly configured until it has one.
 
-If some addresses in a read fail, the rest are still sent and the failed ones are `null`, with a warning naming them. If they all fail, the node reports an error. Both backends behave the same way.
+If some addresses in a read fail, the rest are still sent and the failed ones are `null`, with a warning naming them. If they all fail, the node reports an error. Every backend behaves the same way.
 
 #### s7-write
 
@@ -325,29 +325,54 @@ The node has no input: it starts polling once the PLC is connected, and is confi
 
 #### s7-browse
 
-Send any message to trigger. Output `msg.payload` contains `{ blocks, areas, addresses, cpuInfo? }`. Output `msg.s7` is `{ op: "browse", server, timestamp, durationMs }` ([Output details](#output-details-msgs7)).
+Send any message to trigger. Output `msg.payload` contains `{ blocks, areas, addresses, tags?, cpuInfo? }`. What it finds depends on the backend:
+
+| Backend | How | Finds |
+|---------|-----|-------|
+| snap7, server | lists the blocks | data blocks with their values; snap7 also `cpuInfo` |
+| nodes7, s7comm, sinumerik, fetchwrite, sim | probes DB 1 up to the highest number set, then the chosen areas, slowly | data blocks and M, I, Q, C, T |
+| webapi | lists the tags | `tags`, and `addresses` with the values of the first 500 |
+
+The address picker in the editor browses the same way (probing DB 1 to 20) and also offers the known NC variables on a `sinumerik` connection.
+
+Output `msg.s7` is `{ op: "browse", server, timestamp, durationMs }` ([Output details](#output-details-msgs7)).
 
 #### s7-control
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `msg.payload` | string | Input: action override (`start`, `stop`, `coldstart`, `reset`) |
-| `msg.payload` | object | Output: `{ action, success: true }` |
+| `msg.payload` | string | Input: action override (see below; `reset` is the old name of `coldstart`). A payload that isn't a string is ignored |
+| `msg.time` | `Date` / number / string | Input for `setclock`: the time to set; the server's time when left out |
+| `msg.block` | string | Input for `upload`: the block, e.g. `DB1`, `FC10`, `OB1` |
+| `msg.payload` | object / `Buffer` | Output: `{ action, success: true }` plus what was read; for `upload` the block itself |
 | `msg.s7` | object | Output: `{ op: "control", server, timestamp, durationMs }` ([Output details](#output-details-msgs7)) |
 
-Requires the **snap7** backend. Send a message to execute the configured action, or override via `msg.payload`.
+Send a message to run the configured action, or override it via `msg.payload`:
+
+| Action | Adds to `msg.payload` | snap7 | webapi |
+|--------|-----------------------|-------|--------|
+| `start`, `stop` | | ✓ | ✓ |
+| `coldstart` | | ✓ | – |
+| `mode` | `mode` (`"run"`, `"stop"`, ...) | ✓ | ✓ (FW V2.9) |
+| `info` | `orderCode`, `firmware`, `serialNumber`, `protection`, ... | ✓ | – |
+| `readclock` | `time` | ✓ | ✓ (FW V3.0) |
+| `setclock` | `time` | ✓ | ✓ (FW V3.1) |
+| `diagbuffer` | `entries`, newest first | ✓ | ✓ (FW V3.1), with texts |
+| `upload` | the block as a `Buffer` | ✓ | – |
+
+The other backends have no CPU functions and report an error. Over PUT/GET an S7-1200/1500 usually refuses start, stop and upload; an S7-1500 can be started and stopped with the `webapi` backend, if the user has the right.
 
 ## Troubleshooting
 
 **node-snap7 not installed** — The snap7 backend requires the native `node-snap7` package. Install it with `npm install node-snap7`. If compilation fails, ensure build tools are installed (`build-essential` on Debian/Ubuntu, Xcode CLI tools on macOS).
 
-**Connection timeout** — Verify the PLC IP is reachable (`ping <ip>`). Check that rack/slot values match your hardware. For S7-1200/1500, ensure "Permit access with PUT/GET" is enabled in the PLC settings.
+**Connection timeout** — Verify the PLC IP is reachable (`ping <ip>`). Check that rack/slot values match your hardware. For S7-1200/1500, ensure "Permit access with PUT/GET" is enabled in the PLC settings. The Web API connects to port 443, not 102.
 
 **LOGO connection** — LOGO PLCs require TSAP-based connections. Set PLC Type to "LOGO" and configure Local TSAP (e.g. `0x0100`) and Remote TSAP (e.g. `0x0200`). TSAPs are hex: `0x0100`, `0100` and `01.00` (as LOGO! Soft Comfort shows them) all mean the same, and a decimal number is read as hex too.
 
 **Address parse errors** — Verify address format. Examples: `DB1,REAL0`, `DB1.DBD0`, `MW4`, `I0.1`, `QB0`. See [Addresses and data types](#addresses-and-data-types).
 
-**"isn't supported by the nodes7 backend"** — nodes7 has no support for that data type (see the table in [Addresses and data types](#addresses-and-data-types)). Switch the connection's backend to `snap7`.
+**"isn't supported by the nodes7 backend"** — nodes7 has no support for that data type (see the table in [Addresses and data types](#addresses-and-data-types)). Switch the connection's backend to `s7comm` (pure JavaScript) or `snap7`.
 
 **"bad quality for …"** — The PLC rejected the address: the DB does not exist, or the address runs past the end of the DB or area.
 
@@ -429,8 +454,8 @@ npm run build
 
 ```
 src/
-├── backend/        # PLC communication backends (nodes7, snap7, sim)
-├── core/           # Address parser, connection manager, poller, rate limiter
+├── backend/        # Backends (nodes7, snap7, s7comm, sinumerik, fetchwrite, webapi, server, sim)
+├── core/           # Address parser, data converter, connection manager, poller, S7comm client and server, Web API client
 ├── nodes/          # Node-RED node definitions (HTML + TypeScript)
 │   ├── s7-config/
 │   ├── s7-read/
@@ -443,8 +468,8 @@ src/
 ├── utils/          # Error codes and helpers
 └── icons/          # Node icons
 test/
-├── helpers/        # Test utilities and mocks
-└── unit/           # Unit tests (backend + core)
+├── helpers/        # Mocks, fake PLCs, traffic captured from real PLCs
+└── unit/           # Unit tests (backend, core, nodes)
 ```
 
 ## Contributing

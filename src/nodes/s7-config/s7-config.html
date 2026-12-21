@@ -756,7 +756,7 @@
     on it, and it can't be mixed with numbers in arithmetic. <b>String</b> is always exact and safe
     to send anywhere. Writes accept any of the three.
     With the <b>nodes7</b> backend, LINT and ULINT only work in s7-read's struct mode for now: nodes7
-    itself can't read or write them, so other reads and writes are refused. Use snap7 for those.</dd>
+    itself can't read or write them, so other reads and writes are refused. Use S7comm or snap7 for those.</dd>
     <dt>Auto connect <span class="property-type">boolean</span></dt>
     <dd>On (the default), the connection opens on deploy and retries after a failure or a lost link,
     backing off up to <b>Max Reconnect</b>. Off, it stays down until a flow sends
@@ -811,13 +811,14 @@
       <tr><td style="padding:3px 8px;">Requires C compiler</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td></tr>
       <tr><td style="padding:3px 8px;">Read / Write</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes, also routed</td><td style="text-align:center;">NC variables, DB/M/I/Q</td><td style="text-align:center;">DB/M/I/Q/C/T</td><td style="text-align:center;">Tags by name</td></tr>
       <tr><td style="padding:3px 8px;">Trigger (polling)</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes</td><td style="text-align:center;">Yes (slower)</td></tr>
-      <tr><td style="padding:3px 8px;">Browse (block listing)</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Native API (fast)</td><td style="text-align:center;">No</td><td style="text-align:center;">Named NC variables</td><td style="text-align:center;">No</td><td style="text-align:center;">Tags by name</td></tr>
+      <tr><td style="padding:3px 8px;">Browse</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Native API (fast)</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Probe-based, named NC variables</td><td style="text-align:center;">Probe-based (slow)</td><td style="text-align:center;">Tags by name</td></tr>
       <tr><td style="padding:3px 8px;">SZL / CPU diagnostics</td><td style="text-align:center;">Simulated</td><td style="text-align:center;">No</td><td style="text-align:center;">Yes</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">No</td><td style="text-align:center;">Mode, clock, diagnostic buffer</td></tr>
       <tr><td style="padding:3px 8px;">Best for</td><td style="text-align:center;">Development</td><td style="text-align:center;">Production (easy setup)</td><td style="text-align:center;">Production (full features)</td><td style="text-align:center;">CPUs behind a gateway</td><td style="text-align:center;">Machine tools</td><td style="text-align:center;">S5 and older plants</td><td style="text-align:center;">Optimized blocks</td></tr>
     </tbody>
   </table>
   <p style="margin-top:8px;"><b>Recommendation:</b> Use <b>nodes7</b> if you just need Read/Write/Trigger &mdash; it works everywhere without compilation.
   Use <b>snap7</b> if you need block listing, CPU diagnostics, or SZL reads.
+  Use <b>S7comm</b> for the data types nodes7 lacks (LINT, UINT, DATE, S5TIME, counters, timers), also without compilation, or for S7 routing.
   Use <b>Simulator</b> for development and testing without a PLC.</p>
   <p><code>node-snap7</code> is listed as an optional dependency. If compilation fails during <code>npm install</code>,
   the package still installs successfully &mdash; only the snap7 backend will be unavailable.</p>
@@ -850,9 +851,9 @@
   </ul>
   <p>NC variables are written by Siemens name (<code>/Channel/State/actParts</code>, <code>/Channel/Spindle/actSpeed[u1,2]</code>) or in the raw form <code>NCK:&lt;area&gt;&lt;unit&gt;/&lt;module&gt;/&lt;column&gt;/&lt;line&gt;:&lt;type&gt;</code>, e.g. <code>NCK:C1/SMA/2/1:LREAL</code> (machine position of axis 1, channel 1). See the README for the list.</p>
   <h3>FETCH/WRITE</h3>
-  <p>Configure the CP with two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own port (e.g. 2000 and 2001); on an S7 CP untick "S7 addressing mode" so DBs are addressed in words. On a CP 1543-1, enable PUT/GET in the CPU too. An S5 floating point value is read and written with the type <code>KG</code> (<code>DB10,KG4</code>).</p>
+  <p>Configure the CP with two connections, FETCH PASSIVE and WRITE PASSIVE, each on its own port (e.g. 2000 and 2001); on an S7 CP untick "S7 addressing mode" (ticked by default) so DBs are addressed in words; with it ticked, DB addresses land at the wrong offset without an error. On a CP 1543-1, enable PUT/GET in the CPU too. An S5 floating point value is read and written with the type <code>KG</code> (<code>DB10,KG4</code>).</p>
   <h3>Web API</h3>
-  <p>In TIA Portal: enable the web server on the interface, add a user with the rights it needs ("read tags", "write tags", "change operating mode", ...), and tick "Accessible from HMI/OPC UA/Web API" on each tag. Tags are written as in TIA Portal: <code>"MyDB".motor.speed</code>, <code>"MyDB".list[3]</code>, <code>"StartButton"</code>.</p>
+  <p>In TIA Portal: enable the web server on the interface, add a user with the rights it needs ("read tags", "write tags", "change operating mode", ...), tick "Accessible from HMI/OPC UA/Web API" on each tag and "Data block accessible from Web server" in the DB's properties. S7-1500 from FW V2.8 and S7-1200 G2; a classic S7-1200 has no Web API. Tags are written as in TIA Portal: <code>"MyDB".motor.speed</code>, <code>"MyDB".list[3]</code>, <code>"StartButton"</code>.</p>
   <h3>TSAP Configuration (LOGO)</h3>
   <p>For Siemens LOGO PLCs, use TSAP addresses instead of rack/slot:</p>
   <ul>

@@ -385,7 +385,10 @@
     <li><b>nodes7:</b> <code>DB1,REAL0</code>, <code>DB1,BOOL0.0</code>, <code>DB1,INT4</code></li>
     <li><b>IEC:</b> <code>DB1.DBD0</code>, <code>DB1.DBX0.0</code>, <code>DB1.DBW4</code></li>
     <li><b>Area:</b> <code>MW0</code>, <code>Q0.0</code>, <code>IB2</code></li>
+    <li><b>Tag name</b> (Web API backend): <code>"MyDB".motor.speed</code>, <code>"MyDB".list[3]</code></li>
+    <li><b>NC variable</b> (SINUMERIK backend): <code>/Channel/State/reqParts</code>, <code>NCK:C1/SMA/2/1:LREAL</code></li>
   </ul>
+  <p>Struct write works on a memory area, so not with tag names or NC variables.</p>
   <h4>Data Type Mapping</h4>
   <ul>
     <li><b>BOOL:</b> <code>true</code>/<code>false</code></li>

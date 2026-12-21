@@ -714,7 +714,9 @@
     <dd>The property holding the addresses: a string (space- or semicolon-separated, e.g.
     <code>"DB1,REAL4 DB1,INT8"</code>), an array of addresses, or an object of
     <code>{ label: address }</code>, whose labels become the output keys. Choosing <code>msg</code>
-    starts from <code>msg.topic</code>. Buffer, bits and struct output read one address.</dd>
+    starts from <code>msg.topic</code>. Buffer, bits and struct output read one address. With the Web API backend
+    an address is a tag name (<code>"MyDB".speed</code>), with SINUMERIK it can be an NC variable
+    (<code>/Channel/State/actParts</code>); see the <code>s7-config</code> help.</dd>
     <dt class="optional">Schema <span class="property-type">msg | flow | global</span></dt>
     <dd>The property holding the struct schema, as an array or a JSON string (struct output only).
     Choosing <code>msg</code> starts from <code>msg.schema</code>.</dd>
@@ -761,7 +763,7 @@
     <b>.cfg import</b> reads the full hardware config exported from SIMATIC Manager via <em>Station → Export…</em> and extracts all symbolic I/O — including modules behind Profibus/Profinet couplers that a live browse cannot discover. Digital inputs/outputs become <code>I0.3</code>/<code>Q0.3</code> addresses, analog channels become <code>IW272</code>/<code>QW272</code>.<br>
     <b>TIA Portal .xml / .sdf import</b> reads a tag table exported from TIA Portal via <em>PLC tags → &lt;table&gt; → Export</em> (Save as type Xml or Sdf). The .xml import also reads SimaticML (<code>SW.Tags.PlcTagTable</code>) as written by TIA Portal Openness; for SimaticML, multilingual comments prefer <code>de-DE</code>, then <code>en-US</code>. User constants (no address) are skipped.</dd>
     <dt>Raw Buffer, Struct, Bit Array</dt>
-    <dd>These read one address, entered in a single <b>Address</b> field in place of the list. Changing
+    <dd>These read a memory area, so not Web API tag names or NC variables. They take one address, entered in a single <b>Address</b> field in place of the list. Changing
     <b>Output</b> to one of them carries the list's first address into that field, and changing back
     puts the field's address back in the list. The list's other addresses stay while the node is open, but
     <b>Done</b> saves only what the chosen output shows.</dd>

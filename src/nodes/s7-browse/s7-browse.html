@@ -223,6 +223,10 @@
     <dd>List of accessible memory areas (Merker, Input, Output) with sizes</dd>
     <dt>payload.addresses <span class="property-type">array</span></dt>
     <dd>Enumerated addresses with current values</dd>
+    <dt class="optional">payload.tags <span class="property-type">array</span></dt>
+    <dd>Web API backend only: the PLC's tags and blocks with <code>name</code>, <code>dataType</code>,
+    <code>hasChildren</code>, <code>readOnly</code> and, for an array, <code>array</code>. <code>blocks</code> and
+    <code>areas</code> are empty then.</dd>
     <dt class="optional">payload.cpuInfo <span class="property-type">object</span></dt>
     <dd>CPU information (snap7 backend only)</dd>
     <dt>s7 <span class="property-type">object</span></dt>
@@ -245,8 +249,10 @@
   <h4>Source: Live PLC</h4>
   <p>Online discovery via the connected PLC. Note that snap7/S7comm does not expose I/O modules behind Profibus or Profinet couplers — only the CPU's own rack is visible.</p>
   <ul>
-    <li><b>snap7:</b> Uses native block listing API (fast, accurate)</li>
-    <li><b>nodes7:</b> Probe-based discovery with rate limiting (slower, max DB number configurable)</li>
+    <li><b>snap7:</b> Uses native block listing API (fast, accurate); data blocks only</li>
+    <li><b>S7 server:</b> Lists the data blocks set in the <code>s7-config</code></li>
+    <li><b>Web API:</b> Lists the tags by name, up to 5000, with the values of the first 500</li>
+    <li><b>nodes7, S7comm, SINUMERIK, FETCH/WRITE, Simulator:</b> Probe-based discovery with rate limiting (slower, max DB number configurable)</li>
   </ul>
   <h4>Source: STEP 7 .cfg export</h4>
   <p>Reads the full hardware layout exported from SIMATIC Manager via <em>Station → Export…</em> — including remote I/O behind Profibus/Profinet couplers. This covers the case where <em>Live</em> cannot see distributed modules. Upload the file in the node editor; the extracted tag list is cached on the node and emitted whenever the node receives a message.</p>

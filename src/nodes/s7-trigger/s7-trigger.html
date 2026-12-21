@@ -135,6 +135,8 @@
   <h4>Polling Interval</h4>
   <p>Time in milliseconds between PLC reads, a whole number of 1 or more. Default: 1000ms. Polling starts
   automatically when the PLC connection is established and pauses during disconnection.</p>
+  <p>With the <b>S7 server</b> backend the node also looks as soon as a PLC or HMI has written, so it sees
+  the change without waiting for the interval. The Web API is slower than S7comm: use a longer interval.</p>
   <h4>Environment variables</h4>
   <p><b>Interval</b> and <b>Deadband</b> each take a number or, by switching the field to <b>env</b>, the
   name of an environment variable (Node-RED's flow or global environment variables, or the process
@@ -156,5 +158,7 @@
   trigger on any change. Useful for filtering noise on analog signals.</p>
   <h4>Multiple Addresses</h4>
   <p>Enter multiple addresses separated by spaces or semicolons. Each address is
-  monitored independently and sends separate messages when changed.</p>
+  monitored independently and sends separate messages when changed. With the Web API backend an address
+  is a tag name (<code>"MyDB".speed</code>), with SINUMERIK it can be an NC variable
+  (<code>/Channel/State/actParts</code>).</p>
 </script>
